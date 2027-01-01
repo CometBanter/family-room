@@ -180,12 +180,30 @@ async function sendMedia(payload, onProgress = () => {}) {
 
   if (msg.type === 'voice') {
     if (!msg.blob) throw new Error(t('uploadFailed'));
-    const fd = new FormData();
-    fd.append('chat_id', chatId);
-    fd.append('voice', msg.blob, 'voice.webm');
-    if (msg.duration) fd.append('duration', String(Math.round(msg.duration)));
-    onProgress(50);
-    await tgCall('sendVoice', fd, true);
+    const type = (msg.blob.type || '').toLowerCase();
+    const isVoiceNative = type.includes('ogg') || type.includes('mpeg') || type.includes('mp4') || type.includes('m4a');
+    const ext = type.includes('ogg') ? 'ogg' : type.includes('mp4') || type.includes('m4a') ? 'm4a' : 'webm';
+    const fileName = `voice.${ext}`;
+
+    const sendAs = async (method, field) => {
+      const fd = new FormData();
+      fd.append('chat_id', chatId);
+      fd.append(field, msg.blob, fileName);
+      if (msg.duration && field === 'voice') fd.append('duration', String(Math.round(msg.duration)));
+      await tgCall(method, fd, true);
+    };
+
+    onProgress(35);
+    try {
+      if (isVoiceNative) {
+        await sendAs('sendVoice', 'voice');
+      } else {
+        await sendAs('sendAudio', 'audio');
+      }
+    } catch (err) {
+      // Telegram rejects some containers; keep the recording instead of losing it.
+      await sendAs('sendDocument', 'document');
+    }
     onProgress(100);
     return { ok: true, remoteId: `voice_${Date.now()}`, deliveredAt: Date.now() };
   }
@@ -328,12 +346,9 @@ function diaryToMessages(entries) {
 }
 
 function mergeMessages(cached, remote) {
-  const pending = new Set(state.outbox.map((o) => o.id));
-  const local = (cached || []).filter(
-    (m) => pending.has(m.id) || m.status === 'queued' || m.status === 'sending' || m.status === 'failed'
-  );
   const seen = new Set(remote.map((m) => m.id));
-  const extra = local.filter((m) => !seen.has(m.id));
+  // Messages this device sent are never echoed back by the bot, so keep the local copy.
+  const extra = (cached || []).filter((m) => !seen.has(m.id));
   return [...remote, ...extra].sort((a, b) => a.timestamp - b.timestamp);
 }
 
@@ -1496,12 +1511,7 @@ async function init() {
   state.outbox = (await dbGetAll('outbox')).sort((a, b) => a.timestamp - b.timestamp);
   state.messages = await loadMessages({ cachedMessages });
   state.messages.sort((a, b) => a.timestamp - b.timestamp);
-  if (state.prefs.approvalStatus === 'approved') {
-    await dbClear('messages').catch(() => {});
-    for (const m of state.messages) {
-      if (m.status === 'sent' || !m.status) await dbPut('messages', m);
-    }
-  }
+  for (const m of state.messages) await dbPut('messages', m);
   syncMembers();
   state.gallery = await loadGallery({ messages: state.messages });
 
