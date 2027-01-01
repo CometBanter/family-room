@@ -72,7 +72,7 @@
               <p class="m3-field-error" id="setup-token-error" role="alert"></p>
             </div>
 
-            <div class="m3-field">
+            <div class="m3-field hidden">
               <label for="setup-worker" class="m3-field-label" data-i18n="workerUrlLabel">Cloudflare Worker URL</label>
               <div class="m3-input-wrap">
                 <input
@@ -97,8 +97,8 @@
 
             <div class="setup-section-divider"></div>
 
-            <!-- Your Profile Section -->
-            <div class="profile-setup-section">
+            <!-- Your Profile Section (identity now comes from the bot) -->
+            <div class="profile-setup-section hidden">
               <h2 class="profile-section-heading" data-i18n="yourProfile">Your profile</h2>
 
               <div class="avatar-picker-stack">
@@ -139,7 +139,7 @@
               </div>
             </div>
 
-            <div class="setup-member-pick">
+            <div class="setup-member-pick hidden">
               <span class="m3-field-label" data-i18n="whoAreYou">Link to family member</span>
               <div id="setup-member-chips" class="member-chip-row" role="radiogroup" aria-label="Choose your family member profile"></div>
             </div>

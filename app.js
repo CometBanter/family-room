@@ -1801,6 +1801,8 @@ function showSetupScreen(mode = 'form') {
   const nameInput = document.getElementById('setup-name');
   document.getElementById('setup-token').value = state.config?.personalToken || '';
   document.getElementById('setup-worker').value = state.config?.workerUrl || DEFAULT_WORKER_URL;
+  // identity is resolved from the bot token, so the name field is not asked for
+  if (!state.prefs.profileName) state.prefs.profileName = '';
   nameInput.value = state.prefs.profileName || '';
   state.setupAvatarDataUrl = state.prefs.profileAvatar || null;
 
@@ -2107,16 +2109,17 @@ function bindGlobalEvents() {
     const nameWrap = nameInput.closest('.m3-input-wrap');
 
     const okToken = validateBotToken(tokenInput.value); // this device's own bot
-    const okWorker = validateWorkerUrl(workerInput.value);
+    const effectiveWorker = (workerInput.value.trim() || DEFAULT_WORKER_URL);
+    const okWorker = validateWorkerUrl(effectiveWorker);
     const cleanName = nameInput.value.trim();
-    const okName = cleanName.length > 0;
+    const okName = true; // the name is resolved from the bot itself
 
     tokenErr.textContent = okToken ? '' : t('invalidToken');
     workerErr.textContent = okWorker ? '' : t('invalidWorker');
-    nameErr.textContent = okName ? '' : t('invalidName');
+    nameErr.textContent = '';
     tokenWrap.classList.toggle('invalid', !okToken);
     workerWrap.classList.toggle('invalid', !okWorker);
-    nameWrap.classList.toggle('invalid', !okName);
+    nameWrap.classList.remove('invalid');
 
     if (!okToken || !okWorker || !okName) {
       haptic([24, 30, 24]);
@@ -2129,7 +2132,7 @@ function bindGlobalEvents() {
     state.prefs.profileAvatar = state.setupAvatarDataUrl || null;
     state.prefs.approvalStatus = 'pending';
 
-    await saveConfig('', workerInput.value, null, tokenInput.value);
+    await saveConfig('', effectiveWorker, null, tokenInput.value);
     await savePrefs();
     await ensureDeviceIdentity();
 
@@ -2149,6 +2152,10 @@ function bindGlobalEvents() {
 
     // Their own bot in the family group is proof enough: straight in.
     if (joinResult && joinResult.status === 'approved') {
+      const member = (joinResult && joinResult.member) || null;
+      if (member && member.name) state.prefs.profileName = member.name;
+      if (member && member.photo) state.prefs.profileAvatar = member.photo;
+      state.prefs.memberId = `tg${state.prefs.deviceId}`;
       state.prefs.approvalStatus = 'approved';
       await savePrefs();
       showAppShell();
