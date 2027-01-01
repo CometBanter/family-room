@@ -636,6 +636,7 @@ const I18N = {
     noMembersYet: 'Nobody else has posted yet',
     linkTitlePlaceholder: 'What is the link about?',
     partLabel: 'Part',
+    emptyChat: 'No messages yet. Say hi to the family.',
     attachLink: 'Share link',
     attachLinkSub: 'Add a tappable card',
     attachDevice: 'From device',
@@ -793,6 +794,7 @@ const I18N = {
     noMembersYet: 'لا أحد نشر رسائل بعد',
     linkTitlePlaceholder: 'عن ماذا هذا الرابط؟',
     partLabel: 'الجزء',
+    emptyChat: 'لا رسائل بعد. ابدأ بالسلام على العائلة.',
     attachLink: 'مشاركة رابط',
     attachLinkSub: 'إضافة بطاقة قابلة للضغط',
     attachDevice: 'من الجهاز',
@@ -2164,6 +2166,11 @@ function renderChats(autoScroll = false) {
   const container = document.getElementById('chat-messages');
   if (!container) return;
   container.innerHTML = '';
+
+  if (state.messages.length === 0) {
+    container.appendChild(el('p', 'empty-state', t('emptyChat')));
+    return;
+  }
 
   const sorted = [...state.messages].sort((a, b) => a.timestamp - b.timestamp);
   let lastDayKey = null;
