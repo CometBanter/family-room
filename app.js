@@ -11,7 +11,7 @@ const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v4';
+const APP_BUILD = 'v5';
 let buildReported = false;
 
 function workerBase() {
@@ -75,6 +75,9 @@ function sendToken() {
 async function tgCall(method, payload, isForm = false) {
   const token = sendToken();
   if (!token) throw new Error(t('invalidToken'));
+  // Relay mode: this phone cannot reach Telegram directly (blocked network), so
+  // the family worker makes the call with this device's own bot token instead.
+  if (state.prefs.relayMode) return await relayCall(method, payload, isForm);
   const init = { method: 'POST' };
   if (isForm) {
     init.body = payload;
@@ -86,7 +89,9 @@ async function tgCall(method, payload, isForm = false) {
   try {
     res = await fetch(`${TG_API}/bot${token}/${method}`, init);
   } catch {
-    throw new Error(t('uploadFailed'));
+    const err = new Error(t('uploadFailed'));
+    err.code = 'network';
+    throw err;
   }
   const data = await res.json().catch(() => null);
   if (!data || !data.ok) {
@@ -94,6 +99,60 @@ async function tgCall(method, payload, isForm = false) {
     throw new Error(`${method}: ${why}`);
   }
   return data.result;
+}
+
+function relayHeaders() {
+  const h = deviceHeaders();
+  delete h['content-type'];
+  return h;
+}
+
+/** Send through the family worker, which calls Telegram with this device's bot. */
+async function relayCall(method, payload, isForm = false) {
+  const token = sendToken();
+  if (!token) throw new Error(t('invalidToken'));
+  if (isForm) {
+    const fd = new FormData();
+    for (const [k, v] of payload.entries()) fd.append(k, v);
+    fd.append('token', token);
+    fd.append('method', method);
+    let res;
+    try {
+      res = await fetch(`${workerBase()}/relay/file`, { method: 'POST', headers: relayHeaders(), body: fd });
+    } catch {
+      throw new Error(t('uploadFailed'));
+    }
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.ok) {
+      throw new Error(`${method}: ${(data && (data.detail || data.error)) || `HTTP ${res.status}`}`);
+    }
+    return data.result;
+  }
+  const data = await workerFetch('/relay', {
+    method: 'POST',
+    body: JSON.stringify({ token, method, params: payload })
+  });
+  if (!data || !data.ok) throw new Error(`${method}: ${(data && data.error) || 'relay_failed'}`);
+  return data.result;
+}
+
+/** A phone that was cut off from Telegram may get it back; check once per launch. */
+async function probeDirectLink() {
+  if (!state.prefs.relayMode) return;
+  const token = sendToken();
+  if (!token) return;
+  try {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 6000);
+    const res = await fetch(`${TG_API}/bot${token}/getMe`, { signal: ctl.signal });
+    clearTimeout(timer);
+    if (res && res.ok) {
+      state.prefs.relayMode = false;
+      await savePrefs();
+    }
+  } catch {
+    // still blocked: stay on relay
+  }
 }
 
 function randomHex(bytes) {
@@ -757,6 +816,7 @@ const I18N = {
     waitingToSend: 'Waiting for connection',
     uploadingPct: 'Uploading {p}%',
     uploadFailed: 'Failed to send · Tap Retry',
+    relayOn: 'This phone relays through the family server (Telegram is blocked on its network). Messages still post as you.',
     attachTitle: 'Share to Family Room',
     attachPhotos: 'Photo grid',
     attachPhotosSub: 'Send a 3-photo moment',
@@ -925,6 +985,7 @@ const I18N = {
     waitingToSend: 'بانتظار الاتصال',
     uploadingPct: 'جارٍ الرفع {p}%',
     uploadFailed: 'فشل الإرسال · اضغط إعادة المحاولة',
+    relayOn: 'هذا الجهاز يرسل عبر خادم العائلة لأن تيليجرام محجوب على شبكته. رسائلك تصل باسمك.',
     attachTitle: 'مشاركة في غرفة العائلة',
     attachPhotos: 'شبكة صور',
     attachPhotosSub: 'إرسال لحظة من 3 صور',
@@ -1743,6 +1804,7 @@ async function refreshFromWorker() {
     if (!buildReported) {
       buildReported = true;
       reportToWorker('/ping', { name: state.prefs.profileName || '' });
+      probeDirectLink();
     }
     if (data.chatId && state.config && state.config.chatId !== data.chatId) {
       state.config = { ...state.config, chatId: data.chatId };
@@ -2984,6 +3046,21 @@ async function processOutboxItem(entry) {
       hasPersonal: Boolean(state.config && state.config.personalToken),
       hasBot: Boolean(state.config && state.config.botToken)
     });
+    if (err && err.code === 'network' && !state.prefs.relayMode) {
+      // Telegram is unreachable from this phone. Switch to relaying through the
+      // worker and send the same message again, right away.
+      state.prefs.relayMode = true;
+      await savePrefs();
+      showSnackbar(t('relayOn'));
+      entry.chatRetry = true;
+      try {
+        await dbPut('outbox', entry);
+        await processOutboxItem(entry);
+        return;
+      } catch {
+        // fall through to the normal failure path
+      }
+    }
     if (!entry.chatRetry) {
       // Whatever Telegram said, a stale family group id is the usual culprit.
       // Pick the current one up from the worker and try exactly once more.
