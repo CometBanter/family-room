@@ -11,7 +11,7 @@ const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v5';
+const APP_BUILD = 'v6';
 let buildReported = false;
 
 function workerBase() {
@@ -473,8 +473,7 @@ function diaryToMessage(e) {
 // Merge album parts (photos and multi-part videos) into single messages.
 function diaryToMessages(entries) {
   const ordered = [...entries].sort((a, b) => a.ts - b.ts || (a.partIndex || 0) - (b.partIndex || 0));
-  const out = [];
-  const albums = new Map();
+  const out = [];  const albums = new Map();
   for (const e of ordered) {
     if (e.mediaGroup && (e.type === 'photo' || e.type === 'video')) {
       let holder = albums.get(e.mediaGroup);
@@ -488,7 +487,29 @@ function diaryToMessages(entries) {
     }
     out.push(e);
   }
-  return out.map((item) => {
+  // One message can reach the diary twice: once from the group webhook, once
+  // from the sending app's own mirror. Same sender, same words, same minute is
+  // one message; keep the group copy because it carries Telegram's file ids.
+  const deduped = [];
+  for (const e of out) {
+    const text = String(e.text || '').trim();
+    const fileId = e.fileId || null;
+    const twin =
+      text || fileId
+        ? deduped.find(
+            (k) =>
+              k.senderId === e.senderId &&
+              Math.abs((k.ts || 0) - (e.ts || 0)) < 90000 &&
+              ((text && String(k.text || '').trim() === text) || (fileId && k.fileId === fileId))
+          )
+        : null;
+    if (twin) {
+      if (twin.viaApp && !e.viaApp) deduped[deduped.indexOf(twin)] = e;
+      continue;
+    }
+    deduped.push(e);
+  }
+  return deduped.map((item) => {
     if (!item.parts) return diaryToMessage(item);
     const first = item.parts[0];
     const base = {
@@ -1801,6 +1822,12 @@ async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
   try {
     const data = await workerFetch('/history?limit=200');
+    if (data.memberId && state.prefs.memberId !== data.memberId) {
+      // The worker knows which member this device belongs to. Speak as that
+      // member so your own messages are yours, not a lookalike second person.
+      state.prefs.memberId = data.memberId;
+      await savePrefs();
+    }
     if (!buildReported) {
       buildReported = true;
       reportToWorker('/ping', { name: state.prefs.profileName || '' });
@@ -1941,6 +1968,7 @@ async function handleDeviceRevoked() {
       const member = res.member || null;
       if (member && member.name) state.prefs.profileName = member.name;
       if (member && member.photo) state.prefs.profileAvatar = member.photo;
+      if (res.memberId) state.prefs.memberId = res.memberId;
       state.prefs.approvalStatus = 'approved';
       revokeHandled = false;
       await savePrefs();
@@ -2254,7 +2282,7 @@ function bindGlobalEvents() {
       const member = (joinResult && joinResult.member) || null;
       if (member && member.name) state.prefs.profileName = member.name;
       if (member && member.photo) state.prefs.profileAvatar = member.photo;
-      state.prefs.memberId = `tg${state.prefs.deviceId}`;
+      state.prefs.memberId = joinResult.memberId || `tg${state.prefs.deviceId}`;
       state.prefs.approvalStatus = 'approved';
       await savePrefs();
       showAppShell();
