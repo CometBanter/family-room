@@ -115,7 +115,22 @@ async function sendMessage(payload) {
     text: prefixed(payload.text),
     link_preview_options: { is_disabled: false }
   });
-  return { ok: true, remoteId: String(result.message_id), deliveredAt: Date.now() };
+  return {
+    ok: true,
+    remoteId: String(result.message_id),
+    deliveredAt: Date.now(),
+    mirrors: [{ type: 'text', text: payload.text }]
+  };
+}
+
+async function mirrorToWorker(items) {
+  if (!items || !items.length) return [];
+  try {
+    const res = await workerFetch('/mirror', { method: 'POST', body: JSON.stringify({ items }) });
+    return (res && res.ids) || [];
+  } catch {
+    return [];
+  }
 }
 
 function fileExtOf(name = '', mime = '') {
@@ -139,7 +154,7 @@ async function sendAlbum(chatId, kind, items, caption) {
     return entry;
   });
   fd.append('media', JSON.stringify(media));
-  await tgCall('sendMediaGroup', fd, true);
+  return await tgCall('sendMediaGroup', fd, true);
 }
 
 /**
@@ -150,6 +165,7 @@ async function sendMedia(payload, onProgress = () => {}) {
   const msg = payload.message || {};
   const chatId = await ensureChatId();
   const caption = prefixed((msg.caption || '').trim());
+  let mirrors = [];
 
   if (msg.type === 'photos') {
     const items = (msg.media || []).filter((p) => p.blob);
@@ -161,12 +177,19 @@ async function sendMedia(payload, onProgress = () => {}) {
       fd.append('photo', items[0].blob, items[0].fileName || 'photo.jpg');
       if (caption) fd.append('caption', caption);
       onProgress(55);
-      await tgCall('sendPhoto', fd, true);
+      const sent = await tgCall('sendPhoto', fd, true);
+      const ph = sent && sent.photo ? sent.photo[sent.photo.length - 1] : null;
+      mirrors = [{ type: 'photo', fileId: ph && ph.file_id, text: msg.caption || '' }];
     } else {
-      await sendAlbum(chatId, 'photo', items, caption);
+      const sent = await sendAlbum(chatId, 'photo', items, caption);
+      mirrors = (sent || []).map((m, i) => ({
+        type: 'photo',
+        fileId: m && m.photo ? m.photo[m.photo.length - 1].file_id : null,
+        text: i === 0 ? msg.caption || '' : ''
+      }));
     }
     onProgress(100);
-    return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now() };
+    return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now(), mirrors };
   }
 
   if (msg.type === 'video') {
@@ -181,12 +204,26 @@ async function sendMedia(payload, onProgress = () => {}) {
       fd.append('supports_streaming', 'true');
       if (parts[0].duration) fd.append('duration', String(Math.round(parts[0].duration)));
       onProgress(55);
-      await tgCall('sendVideo', fd, true);
+      const sent = await tgCall('sendVideo', fd, true);
+      mirrors = [{
+        type: 'video',
+        fileId: sent && sent.video ? sent.video.file_id : null,
+        thumbFileId: sent && sent.video && sent.video.thumbnail ? sent.video.thumbnail.file_id : null,
+        duration: sent && sent.video ? sent.video.duration : null,
+        text: msg.caption || ''
+      }];
     } else {
-      await sendAlbum(chatId, 'video', parts, caption);
+      const sent = await sendAlbum(chatId, 'video', parts, caption);
+      mirrors = (sent || []).map((m, i) => ({
+        type: 'video',
+        fileId: m && m.video ? m.video.file_id : null,
+        thumbFileId: m && m.video && m.video.thumbnail ? m.video.thumbnail.file_id : null,
+        duration: m && m.video ? m.video.duration : null,
+        text: i === 0 ? msg.caption || '' : ''
+      }));
     }
     onProgress(100);
-    return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now() };
+    return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now(), mirrors };
   }
 
   if (msg.type === 'voice') {
@@ -201,7 +238,10 @@ async function sendMedia(payload, onProgress = () => {}) {
       fd.append('chat_id', chatId);
       fd.append(field, msg.blob, fileName);
       if (msg.duration && field === 'voice') fd.append('duration', String(Math.round(msg.duration)));
-      await tgCall(method, fd, true);
+      const sent = await tgCall(method, fd, true);
+      const media = sent && (sent.voice || sent.audio || sent.document);
+      mirrors = [{ type: media === (sent && sent.voice) ? 'voice' : 'document', fileId: media ? media.file_id : null, fileName: fileName }];
+      return sent;
     };
 
     onProgress(35);
@@ -216,7 +256,12 @@ async function sendMedia(payload, onProgress = () => {}) {
       await sendAs('sendDocument', 'document');
     }
     onProgress(100);
-    return { ok: true, remoteId: `voice_${Date.now()}`, deliveredAt: Date.now() };
+    return {
+      ok: true,
+      remoteId: `voice_${Date.now()}`,
+      deliveredAt: Date.now(),
+      mirrors: [{ type: 'voice', fileId: mirrors[0] && mirrors[0].fileId, duration: msg.duration || null, text: '' }]
+    };
   }
 
   if (msg.type === 'file') {
@@ -227,9 +272,21 @@ async function sendMedia(payload, onProgress = () => {}) {
     fd.append('document', f.blob, f.name || 'file');
     if (caption) fd.append('caption', caption);
     onProgress(50);
-    await tgCall('sendDocument', fd, true);
+    const sent = await tgCall('sendDocument', fd, true);
     onProgress(100);
-    return { ok: true, remoteId: `doc_${Date.now()}`, deliveredAt: Date.now() };
+    return {
+      ok: true,
+      remoteId: `doc_${Date.now()}`,
+      deliveredAt: Date.now(),
+      mirrors: [{
+        type: 'document',
+        fileId: sent && sent.document ? sent.document.file_id : null,
+        fileName: sent && sent.document ? sent.document.file_name : f.name,
+        fileSize: sent && sent.document ? sent.document.file_size : f.size,
+        mime: sent && sent.document ? sent.document.mime_type : f.mime,
+        text: msg.caption || ''
+      }]
+    };
   }
 
   throw new Error(t('uploadFailed'));
@@ -358,8 +415,9 @@ function diaryToMessages(entries) {
 
 function mergeMessages(cached, remote) {
   const seen = new Set(remote.map((m) => m.id));
-  // Messages this device sent are never echoed back by the bot, so keep the local copy.
-  const extra = (cached || []).filter((m) => !seen.has(m.id));
+  // Keep local copies that the diary does not have yet, and drop any the worker
+  // has already mirrored back to us (that would show twice).
+  const extra = (cached || []).filter((m) => !seen.has(m.id) && !(m.mirrorId && seen.has(m.mirrorId)));
   return [...remote, ...extra].sort((a, b) => a.timestamp - b.timestamp);
 }
 
@@ -1038,6 +1096,7 @@ const state = {
   isInstalled: false,
   setupSelectedMember: '',
   setupProfiles: [],
+  memberPhotos: {},
   setupExisting: false,
   pollTimer: null,
   approvalTimer: null,
@@ -1087,6 +1146,31 @@ function getMember(id) {
   return makeMember(id || 'unknown', (msg && msg.senderName) || '', FAMILY_MEMBERS.length);
 }
 
+function memberPhoto(member) {
+  const key = String((member && member.name) || '').trim().toLowerCase();
+  if (!key || !state.memberPhotos) return null;
+  return state.memberPhotos[key] || null;
+}
+
+async function loadMemberPhotos() {
+  if (!state.config || !state.config.botToken || state.prefs.approvalStatus !== 'approved') return;
+  try {
+    const res = await fetch(`${workerBase()}/profiles`, {
+      headers: { authorization: `Bearer ${state.config.botToken}` }
+    });
+    const data = await res.json();
+    const map = {};
+    (data.profiles || []).forEach((p) => {
+      if (p.photo) map[String(p.name || '').trim().toLowerCase()] = p.photo;
+    });
+    state.memberPhotos = map;
+    renderChats(false);
+    renderDesktopRail();
+  } catch {
+    // profiles are a nicety; ignore failures
+  }
+}
+
 function memberName(member) {
   if (member.id === state.prefs.memberId && state.prefs.profileName) {
     return state.prefs.profileName;
@@ -1117,6 +1201,13 @@ function applyAvatarToCircle(node, member) {
   if (isMe && state.prefs.profileAvatar) {
     const img = document.createElement('img');
     img.src = state.prefs.profileAvatar;
+    img.alt = memberName(member);
+    img.className = 'member-avatar-img';
+    node.style.background = 'transparent';
+    node.appendChild(img);
+  } else if (memberPhoto(member)) {
+    const img = document.createElement('img');
+    img.src = memberPhoto(member);
     img.alt = memberName(member);
     img.className = 'member-avatar-img';
     node.style.background = 'transparent';
@@ -1555,6 +1646,7 @@ async function init() {
       flushOutbox();
     }
     startMessagePolling();
+    loadMemberPhotos();
     if (state.prefs.notifications) {
       registerPush({ enabled: true, memberId: state.prefs.memberId });
     }
@@ -1719,6 +1811,7 @@ async function pollApprovalOnce(manual) {
       showSnackbar(t('approvedToast'));
       showAppShell();
       startMessagePolling();
+      loadMemberPhotos();
       if (state.prefs.notifications) {
         registerPush({ enabled: true, memberId: state.prefs.memberId });
       }
@@ -2282,8 +2375,18 @@ function renderChats(autoScroll = false) {
     if (!isMe) {
       const avatarCol = el('div', 'msg-avatar-col');
       if (!sameNext) {
-        const av = el('div', 'msg-avatar', memberInitials(sender));
-        av.style.background = sender.bg;
+        const av = el('div', 'msg-avatar');
+        const photo = memberPhoto(sender);
+        if (photo) {
+          const img = document.createElement('img');
+          img.src = photo;
+          img.alt = memberName(sender);
+          img.style.cssText = 'width:100%;height:100%;object-fit:cover;border-radius:inherit;display:block;';
+          av.appendChild(img);
+        } else {
+          av.textContent = memberInitials(sender);
+          av.style.background = sender.bg;
+        }
         avatarCol.appendChild(av);
       }
       row.appendChild(avatarCol);
@@ -2702,9 +2805,11 @@ async function processOutboxItem(entry) {
       if (sent && sent.remoteId) {
         msg.remoteId = sent.remoteId;
       }
+      const mirrored = await mirrorToWorker(sent && sent.mirrors);
+      if (mirrored.length) msg.mirrorId = mirrored[0];
       entry.progress = 100;
     } else {
-      await sendMedia(
+      const mediaSent = await sendMedia(
         {
           id: msg.id,
           type: msg.type,
@@ -2717,6 +2822,8 @@ async function processOutboxItem(entry) {
           refreshQueueSheetIfOpen();
         }
       );
+      const mirrored = await mirrorToWorker(mediaSent && mediaSent.mirrors);
+      if (mirrored.length) msg.mirrorId = mirrored[0];
     }
 
     // Success — mark message sent and remove from IndexedDB outbox
