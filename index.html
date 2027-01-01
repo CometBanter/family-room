@@ -95,6 +95,29 @@
               <p class="m3-field-error" id="setup-worker-error" role="alert"></p>
             </div>
 
+            <div class="m3-field">
+              <label for="setup-personal-token" class="m3-field-label" data-i18n="personalTokenLabel">Your own bot token (optional)</label>
+              <div class="m3-input-wrap">
+                <input
+                  type="password"
+                  id="setup-personal-token"
+                  class="m3-input mono"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+                  aria-describedby="setup-personal-token-error"
+                />
+                <button
+                  type="button"
+                  class="icon-btn eye-btn ripple"
+                  data-toggle-visibility="setup-personal-token"
+                  aria-label="Show or hide personal bot token"
+                ></button>
+              </div>
+              <p class="m3-field-hint" data-i18n="personalTokenHint">Make your own bot in BotFather, add it to the family group, and paste its token here. Your messages will come from your own bot. Leave empty to send through the family bot.</p>
+              <p class="m3-field-error" id="setup-personal-token-error" role="alert"></p>
+            </div>
+
             <div class="setup-section-divider"></div>
 
             <!-- Your Profile Section -->
