@@ -2929,6 +2929,19 @@ async function processOutboxItem(entry) {
     updateQueueBanner();
     refreshQueueSheetIfOpen();
   } catch (err) {
+    const msgText = (err && err.message) || '';
+    if (/chat not found|group chat was upgraded|not enough rights/i.test(msgText) && !entry.chatRetry) {
+      // The family group changed its id. Pick up the new one and try again.
+      entry.chatRetry = true;
+      try {
+        await ensureChatId(true);
+        await dbPut('outbox', entry);
+        await processOutboxItem(entry);
+        return;
+      } catch {
+        // fall through to the normal failure path
+      }
+    }
     entry.status = 'failed';
     entry.error = err.message || t('uploadFailed');
     await dbPut('outbox', entry);
