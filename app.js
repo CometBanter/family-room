@@ -9,6 +9,10 @@
 // The deployed worker. This is the default value shown in setup.
 const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
+// Bumped on every deploy. The worker records it per device so a phone running a
+// stale build is visible from the server instead of guessed from a screenshot.
+const APP_BUILD = 'v4';
+let buildReported = false;
 
 function workerBase() {
   const url = (state.config && state.config.workerUrl) || DEFAULT_WORKER_URL;
@@ -21,6 +25,18 @@ function deviceHeaders() {
     'x-device-id': state.prefs.deviceId || '',
     'x-device-key': state.prefs.deviceKey || ''
   };
+}
+
+function reportToWorker(path, payload) {
+  try {
+    fetch(workerBase() + path, {
+      method: 'POST',
+      headers: deviceHeaders(),
+      body: JSON.stringify({ build: APP_BUILD, ...payload })
+    }).catch(() => {});
+  } catch {
+    /* diagnostics must never break a send */
+  }
 }
 
 async function workerFetch(path, options = {}) {
@@ -1724,6 +1740,10 @@ async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
   try {
     const data = await workerFetch('/history?limit=200');
+    if (!buildReported) {
+      buildReported = true;
+      reportToWorker('/ping', { name: state.prefs.profileName || '' });
+    }
     if (data.chatId && state.config && state.config.chatId !== data.chatId) {
       state.config = { ...state.config, chatId: data.chatId };
       await saveConfig(state.config.botToken, state.config.workerUrl, data.chatId, state.config.personalToken);
@@ -2954,8 +2974,19 @@ async function processOutboxItem(entry) {
     refreshQueueSheetIfOpen();
   } catch (err) {
     const msgText = (err && err.message) || '';
-    if (/chat not found|group chat was upgraded|not enough rights/i.test(msgText) && !entry.chatRetry) {
-      // The family group changed its id. Pick up the new one and try again.
+    // Report the real reason to the worker so a failed send is diagnosable from
+    // the server, not only from whatever the phone shows on screen.
+    reportToWorker('/client-error', {
+      error: msgText,
+      code: (err && err.code) || null,
+      kind: entry.type,
+      chatId: state.config ? state.config.chatId : null,
+      hasPersonal: Boolean(state.config && state.config.personalToken),
+      hasBot: Boolean(state.config && state.config.botToken)
+    });
+    if (!entry.chatRetry) {
+      // Whatever Telegram said, a stale family group id is the usual culprit.
+      // Pick the current one up from the worker and try exactly once more.
       entry.chatRetry = true;
       try {
         await ensureChatId(true);
@@ -3341,7 +3372,9 @@ function renderQueueSheetBody(body) {
     const statusText = el('small', '');
     if (entry.status === 'failed') {
       statusText.classList.add('is-failed');
-      statusText.textContent = t('uploadFailed');
+      const why = String(entry.error || '').replace(/^sendMessage:\s*/i, '').trim();
+      statusText.textContent = why ? why.slice(0, 120) : t('uploadFailed');
+      if (why) statusText.title = why;
     } else if (entry.status === 'sending') {
       statusText.textContent = t('uploadingPct', { p: entry.progress });
     } else {
@@ -4431,9 +4464,21 @@ async function estimateStorage() {
 function registerServiceWorker() {
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {
+      navigator.serviceWorker.register('./sw.js').then((reg) => {
+        // Ask for the newest sw.js right away instead of on the next launch.
+        if (reg && reg.update) reg.update().catch(() => {});
+      }).catch(() => {
         // Ignore registration errors in restricted sandboxes
       });
+    });
+    // When a freshly deployed build takes over, reload once so the app runs the
+    // new code instead of the copy it was launched with. Without this, an
+    // installed phone can sit on an old build until it is force-closed twice.
+    let reloadedForNewBuild = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloadedForNewBuild) return;
+      reloadedForNewBuild = true;
+      location.reload();
     });
     navigator.serviceWorker.addEventListener('message', (e) => {
       if (e.data && e.data.type === 'FLUSH_OUTBOX' && !state.isOfflineEffective()) {
