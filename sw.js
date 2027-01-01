@@ -1,6 +1,6 @@
 /* Family Room Service Worker — Offline Caching & App Shell */
-const SHELL_CACHE = 'family-room-shell-v1';
-const RUNTIME_CACHE = 'family-room-runtime-v1';
+const SHELL_CACHE = 'family-room-shell-v2';
+const RUNTIME_CACHE = 'family-room-runtime-v2';
 
 const PRECACHE_URLS = [
   './',
@@ -84,19 +84,20 @@ self.addEventListener('fetch', (event) => {
       return;
     }
 
+    // Network first: an installed app must pick up the newest build on its next
+    // launch, not the launch after that. Cache is the offline fallback.
     event.respondWith(
       caches.open(RUNTIME_CACHE).then(async (cache) => {
         const cached = (await cache.match(request)) || (await caches.match(request));
-        const networkPromise = fetch(request)
-          .then((response) => {
-            if (response && response.status === 200 && response.type === 'basic') {
-              cache.put(request, response.clone());
-            }
-            return response;
-          })
-          .catch(() => cached);
-
-        return cached || networkPromise;
+        try {
+          const response = await fetch(request);
+          if (response && response.status === 200 && response.type === 'basic') {
+            cache.put(request, response.clone());
+          }
+          return response;
+        } catch {
+          return cached || Response.error();
+        }
       })
     );
   }
