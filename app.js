@@ -11,7 +11,7 @@ const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v7';
+const APP_BUILD = 'v8';
 let buildReported = false;
 
 function workerBase() {
@@ -379,7 +379,7 @@ async function sendMedia(payload, onProgress = () => {}) {
       ok: true,
       remoteId: `voice_${Date.now()}`,
       deliveredAt: Date.now(),
-      mirrors: [{ type: 'voice', fileId: mirrors[0] && mirrors[0].fileId, duration: msg.duration || null, text: '' }]
+      mirrors: [{ type: 'voice', fileId: mirrors[0] && mirrors[0].fileId, tgId: mirrors[0] && mirrors[0].tgId, duration: msg.duration || null, text: '' }]
     };
   }
 
@@ -507,6 +507,17 @@ function diaryToMessages(entries) {
     let twin = tgId
       ? deduped.find((k) => k.tgId && String(k.tgId) === tgId && k.senderId === e.senderId)
       : null;
+    if (!twin && !text) {
+      // Captionless media: each bot sees a different file id, so only the clock
+      // can tell that the app's copy and the group copy are one message.
+      twin = deduped.find(
+        (k) =>
+          k.senderId === e.senderId &&
+          k.type === e.type &&
+          !String(k.text || '').trim() &&
+          Math.abs((k.ts || 0) - (e.ts || 0)) < 5000
+      );
+    }
     if (!twin) {
       twin =
         text || fileId
@@ -516,15 +527,7 @@ function diaryToMessages(entries) {
                 Math.abs((k.ts || 0) - (e.ts || 0)) < 90000 &&
                 ((text && String(k.text || '').trim() === text) || (fileId && k.fileId === fileId))
             )
-          : // Captionless media: each bot sees a different file id, so only the
-            // clock can tell that the app's copy and the group copy are one.
-            deduped.find(
-              (k) =>
-                k.senderId === e.senderId &&
-                k.type === e.type &&
-                !String(k.text || '').trim() &&
-                Math.abs((k.ts || 0) - (e.ts || 0)) < 5000
-            );
+          : null;
     }
     if (twin) {
       if (twin.viaApp && !e.viaApp) deduped[deduped.indexOf(twin)] = e;
