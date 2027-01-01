@@ -629,7 +629,8 @@ async function requestJoinApproval(payload) {
       deviceKey: state.prefs.deviceKey,
       name: payload.name,
       avatar: payload.avatarDataUrl || null,
-      existing: Boolean(state.setupExisting)
+      existing: Boolean(state.setupExisting),
+      botToken: sendToken()
     })
   });
 }
@@ -2132,8 +2133,9 @@ function bindGlobalEvents() {
     await savePrefs();
     await ensureDeviceIdentity();
 
+    let joinResult = null;
     try {
-      await requestJoinApproval({
+      joinResult = await requestJoinApproval({
         name: cleanName,
         avatarDataUrl: state.prefs.profileAvatar,
         memberId: state.prefs.memberId
@@ -2142,6 +2144,20 @@ function bindGlobalEvents() {
       showSnackbar(t('joinFailed'));
       state.prefs.approvalStatus = 'none';
       await savePrefs();
+      return;
+    }
+
+    // Their own bot in the family group is proof enough: straight in.
+    if (joinResult && joinResult.status === 'approved') {
+      state.prefs.approvalStatus = 'approved';
+      await savePrefs();
+      showAppShell();
+      startMessagePolling();
+      loadMemberPhotos();
+      if (state.prefs.notifications) {
+        registerPush({ enabled: true, memberId: state.prefs.memberId });
+      }
+      await refreshFromWorker();
       return;
     }
 
