@@ -1550,7 +1550,7 @@ function startMessagePolling() {
     if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
       refreshFromWorker();
     }
-  }, 20000);
+  }, 10000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
       refreshFromWorker();
