@@ -622,11 +622,6 @@ function urlBase64ToUint8Array(base64String) {
  */
 async function requestJoinApproval(payload) {
   await ensureDeviceIdentity();
-  // Hand the worker the bot token once, so the cron poller can run.
-  await workerFetch('/config', {
-    method: 'POST',
-    body: JSON.stringify({ token: (state.config && state.config.botToken) || '' })
-  }).catch(() => null);
   return await workerFetch('/join', {
     method: 'POST',
     body: JSON.stringify({
@@ -767,7 +762,11 @@ const I18N = {
     errBadRequest: 'The worker rejected this request.',
     errWorkerOld: 'The worker is out of date. Redeploy it.',
     personalTokenLabel: 'Your own bot token (optional)',
-    personalTokenHint: 'Your own bot posts your messages to the family group, so they show under your name. Make one in BotFather, add it to the group, paste the token here. Empty means you send through the family bot.',
+    personalTokenHint: 'Make your own bot in BotFather, add it to the family group, and paste its token here. Your messages post from your own bot.',
+    legacyTokenTitle: 'Family admin token on this device',
+    legacyTokenSub: 'This phone still stores the family bot token from the old setup. Remove it: your own bot token is enough.',
+    legacyTokenBtn: 'Remove it',
+    legacyTokenDone: 'Family admin token removed from this device',
     attachLink: 'Share link',
     attachLinkSub: 'Add a tappable card',
     attachDevice: 'From device',
@@ -1196,11 +1195,9 @@ function memberPhoto(member) {
 }
 
 async function loadMemberPhotos() {
-  if (!state.config || !state.config.botToken || state.prefs.approvalStatus !== 'approved') return;
+  if (!state.config || state.prefs.approvalStatus !== 'approved') return;
   try {
-    const res = await fetch(`${workerBase()}/profiles`, {
-      headers: { authorization: `Bearer ${state.config.botToken}` }
-    });
+    const res = await fetch(`${workerBase()}/profiles`, { headers: deviceHeaders() });
     const data = await res.json();
     const map = {};
     (data.profiles || []).forEach((p) => {
@@ -1654,7 +1651,11 @@ async function init() {
 
   // Load saved credentials
   const savedConfig = await dbGet('config', 'credentials');
-  if (savedConfig && validateBotToken(savedConfig.botToken) && validateWorkerUrl(savedConfig.workerUrl)) {
+  if (
+    savedConfig &&
+    validateWorkerUrl(savedConfig.workerUrl) &&
+    (validateBotToken(savedConfig.personalToken) || validateBotToken(savedConfig.botToken))
+  ) {
     state.config = {
       botToken: savedConfig.botToken,
       workerUrl: savedConfig.workerUrl,
@@ -1797,9 +1798,8 @@ function showSetupScreen(mode = 'form') {
 
   // Pre-fill existing fields when editing
   const nameInput = document.getElementById('setup-name');
-  document.getElementById('setup-token').value = state.config?.botToken || '';
+  document.getElementById('setup-token').value = state.config?.personalToken || '';
   document.getElementById('setup-worker').value = state.config?.workerUrl || DEFAULT_WORKER_URL;
-  document.getElementById('setup-personal-token').value = state.config?.personalToken || '';
   nameInput.value = state.prefs.profileName || '';
   state.setupAvatarDataUrl = state.prefs.profileAvatar || null;
 
@@ -1927,17 +1927,15 @@ async function loadSetupProfiles() {
   const tokenEl = document.getElementById('setup-token');
   const workerEl = document.getElementById('setup-worker');
   if (!tokenEl || !workerEl) return;
-  const token = tokenEl.value.trim();
   const worker = workerEl.value.trim();
-  if (!validateBotToken(token) || !validateWorkerUrl(worker)) {
+  if (!validateWorkerUrl(worker)) {
     state.setupProfiles = [];
     renderSetupMemberChips();
     return;
   }
   try {
-    const res = await fetch(`${worker.replace(/\/+$/, '')}/profiles`, {
-      headers: { authorization: `Bearer ${token}` }
-    });
+    await ensureDeviceIdentity();
+    const res = await fetch(`${worker.replace(/\/+$/, '')}/profiles`, { headers: deviceHeaders() });
     const data = await res.json();
     state.setupProfiles = (data && Array.isArray(data.profiles)) ? data.profiles : [];
   } catch {
@@ -2107,15 +2105,7 @@ function bindGlobalEvents() {
     const workerWrap = workerInput.closest('.m3-input-wrap');
     const nameWrap = nameInput.closest('.m3-input-wrap');
 
-    const personalInput = document.getElementById('setup-personal-token');
-    const personalErr = document.getElementById('setup-personal-token-error');
-    const personalWrap = personalInput.closest('.m3-input-wrap');
-    const personalValue = personalInput.value.trim();
-    const okPersonal = personalValue.length === 0 || validateBotToken(personalValue);
-    personalErr.textContent = okPersonal ? '' : t('invalidToken');
-    personalWrap.classList.toggle('invalid', !okPersonal);
-
-    const okToken = validateBotToken(tokenInput.value);
+    const okToken = validateBotToken(tokenInput.value); // this device's own bot
     const okWorker = validateWorkerUrl(workerInput.value);
     const cleanName = nameInput.value.trim();
     const okName = cleanName.length > 0;
@@ -2127,7 +2117,7 @@ function bindGlobalEvents() {
     workerWrap.classList.toggle('invalid', !okWorker);
     nameWrap.classList.toggle('invalid', !okName);
 
-    if (!okToken || !okWorker || !okName || !okPersonal) {
+    if (!okToken || !okWorker || !okName) {
       haptic([24, 30, 24]);
       return;
     }
@@ -2138,7 +2128,7 @@ function bindGlobalEvents() {
     state.prefs.profileAvatar = state.setupAvatarDataUrl || null;
     state.prefs.approvalStatus = 'pending';
 
-    await saveConfig(tokenInput.value, workerInput.value, null, personalValue);
+    await saveConfig('', workerInput.value, null, tokenInput.value);
     await savePrefs();
     await ensureDeviceIdentity();
 
@@ -4195,12 +4185,12 @@ async function renderSettings() {
 
   // Bot Token field (password + eye)
   const tokField = el('div', 'm3-field');
-  tokField.appendChild(el('label', 'm3-field-label', t('botTokenLabel')));
+  tokField.appendChild(el('label', 'm3-field-label', t('personalTokenLabel')));
   const tokWrap = el('div', 'm3-input-wrap');
   const tokInput = el('input', 'm3-input mono');
   tokInput.type = 'password';
   tokInput.id = 'settings-token';
-  tokInput.value = state.config?.botToken || '';
+  tokInput.value = state.config?.personalToken || '';
   const tokEye = el('button', 'icon-btn eye-btn ripple');
   tokEye.type = 'button';
   tokEye.dataset.toggleVisibility = 'settings-token';
@@ -4225,22 +4215,24 @@ async function renderSettings() {
   wrkField.appendChild(wrkWrap);
   g2.appendChild(wrkField);
 
-  // Personal bot token: their own bot posts their messages to the group
-  const perField = el('div', 'm3-field');
-  perField.appendChild(el('label', 'm3-field-label', t('personalTokenLabel')));
-  const perWrap = el('div', 'm3-input-wrap');
-  const perInput = el('input', 'm3-input mono');
-  perInput.type = 'password';
-  perInput.id = 'settings-personal-token';
-  perInput.value = (state.config && state.config.personalToken) || '';
-  const perEye = el('button', 'icon-btn eye-btn ripple');
-  perEye.type = 'button';
-  perEye.dataset.toggleVisibility = 'settings-personal-token';
-  setIcon(perEye, 'eye');
-  perWrap.append(perInput, perEye);
-  perField.appendChild(perWrap);
-  perField.appendChild(el('small', 'm3-field-hint', t('personalTokenHint')));
-  g2.appendChild(perField);
+  if (state.config && state.config.botToken && state.config.personalToken) {
+    const legacyRow = el('div', 'settings-row');
+    const legacyText = el('div', 'settings-row-text');
+    legacyText.append(
+      el('strong', '', t('legacyTokenTitle')),
+      el('small', '', t('legacyTokenSub'))
+    );
+    const legacyBtn = el('button', 'm3-btn m3-btn-outlined ripple', t('legacyTokenBtn'));
+    legacyBtn.type = 'button';
+    legacyBtn.addEventListener('click', async () => {
+      haptic(10);
+      await saveConfig('', state.config.workerUrl, null, state.config.personalToken);
+      showSnackbar(t('legacyTokenDone'));
+      renderSettings();
+    });
+    legacyRow.append(legacyText, legacyBtn);
+    g2.appendChild(legacyRow);
+  }
 
   const credErr = el('p', 'm3-field-error');
   g2.appendChild(credErr);
@@ -4250,19 +4242,16 @@ async function renderSettings() {
   saveCredBtn.addEventListener('click', async () => {
     const okT = validateBotToken(tokInput.value);
     const okW = validateWorkerUrl(wrkInput.value);
-    const perVal = perInput.value.trim();
-    const okP = perVal.length === 0 || validateBotToken(perVal);
     tokWrap.classList.toggle('invalid', !okT);
     wrkWrap.classList.toggle('invalid', !okW);
-    perWrap.classList.toggle('invalid', !okP);
-    if (!okT || !okW || !okP) {
-      credErr.textContent = !okT || !okP ? t('invalidToken') : t('invalidWorker');
+    if (!okT || !okW) {
+      credErr.textContent = !okT ? t('invalidToken') : t('invalidWorker');
       haptic([24, 30, 24]);
       return;
     }
     credErr.textContent = '';
     haptic(12);
-    await saveConfig(tokInput.value, wrkInput.value, null, perVal);
+    await saveConfig('', wrkInput.value, null, tokInput.value);
     showSnackbar(t('credentialsSaved'));
   });
   g2.appendChild(saveCredBtn);
