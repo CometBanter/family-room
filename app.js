@@ -11,7 +11,7 @@ const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v6';
+const APP_BUILD = 'v7';
 let buildReported = false;
 
 function workerBase() {
@@ -211,7 +211,7 @@ async function sendMessage(payload) {
     ok: true,
     remoteId: String(result.message_id),
     deliveredAt: Date.now(),
-    mirrors: [{ type: 'text', text: payload.text }]
+    mirrors: [{ type: 'text', text: payload.text, tgId: result && result.message_id }]
   };
 }
 
@@ -290,12 +290,13 @@ async function sendMedia(payload, onProgress = () => {}) {
       onProgress(55);
       const sent = await tgCall('sendPhoto', fd, true);
       const ph = sent && sent.photo ? sent.photo[sent.photo.length - 1] : null;
-      mirrors = [{ type: 'photo', fileId: ph && ph.file_id, text: msg.caption || '' }];
+      mirrors = [{ type: 'photo', fileId: ph && ph.file_id, tgId: sent && sent.message_id, text: msg.caption || '' }];
     } else {
       const sent = await sendAlbum(chatId, 'photo', items, caption);
       mirrors = (sent || []).map((m, i) => ({
         type: 'photo',
         fileId: m && m.photo ? m.photo[m.photo.length - 1].file_id : null,
+        tgId: m && m.message_id,
         text: i === 0 ? msg.caption || '' : ''
       }));
     }
@@ -321,6 +322,7 @@ async function sendMedia(payload, onProgress = () => {}) {
         fileId: sent && sent.video ? sent.video.file_id : null,
         thumbFileId: sent && sent.video && sent.video.thumbnail ? sent.video.thumbnail.file_id : null,
         duration: sent && sent.video ? sent.video.duration : null,
+        tgId: sent && sent.message_id,
         text: msg.caption || ''
       }];
     } else {
@@ -351,7 +353,7 @@ async function sendMedia(payload, onProgress = () => {}) {
       if (msg.duration && field === 'voice') fd.append('duration', String(Math.round(msg.duration)));
       const sent = await tgCall(method, fd, true);
       const media = sent && (sent.voice || sent.audio || sent.document);
-      mirrors = [{ type: media === (sent && sent.voice) ? 'voice' : 'document', fileId: media ? media.file_id : null, fileName: fileName }];
+      mirrors = [{ type: media === (sent && sent.voice) ? 'voice' : 'document', fileId: media ? media.file_id : null, tgId: sent && sent.message_id, fileName: fileName }];
       return sent;
     };
 
@@ -363,6 +365,12 @@ async function sendMedia(payload, onProgress = () => {}) {
         await sendAs('sendAudio', 'audio');
       }
     } catch (err) {
+      // Only switch format when Telegram actually rejected the file. A network
+      // failure or a lost response may mean the voice note DID post, and sending
+      // the fallback then would put the same recording in the room twice.
+      const why = String((err && err.message) || '');
+      const rejected = /Bad Request|wrong file|file must be|unsupported|MEDIA_|VOICE_MESSAGES/i.test(why);
+      if (!rejected) throw err;
       // Telegram rejects some containers; keep the recording instead of losing it.
       await sendAs('sendDocument', 'document');
     }
@@ -392,6 +400,7 @@ async function sendMedia(payload, onProgress = () => {}) {
       mirrors: [{
         type: 'document',
         fileId: sent && sent.document ? sent.document.file_id : null,
+        tgId: sent && sent.message_id,
         fileName: sent && sent.document ? sent.document.file_name : f.name,
         fileSize: sent && sent.document ? sent.document.file_size : f.size,
         mime: sent && sent.document ? sent.document.mime_type : f.mime,
@@ -494,15 +503,29 @@ function diaryToMessages(entries) {
   for (const e of out) {
     const text = String(e.text || '').trim();
     const fileId = e.fileId || null;
-    const twin =
-      text || fileId
-        ? deduped.find(
-            (k) =>
-              k.senderId === e.senderId &&
-              Math.abs((k.ts || 0) - (e.ts || 0)) < 90000 &&
-              ((text && String(k.text || '').trim() === text) || (fileId && k.fileId === fileId))
-          )
-        : null;
+    const tgId = e.tgId ? String(e.tgId) : null;
+    let twin = tgId
+      ? deduped.find((k) => k.tgId && String(k.tgId) === tgId && k.senderId === e.senderId)
+      : null;
+    if (!twin) {
+      twin =
+        text || fileId
+          ? deduped.find(
+              (k) =>
+                k.senderId === e.senderId &&
+                Math.abs((k.ts || 0) - (e.ts || 0)) < 90000 &&
+                ((text && String(k.text || '').trim() === text) || (fileId && k.fileId === fileId))
+            )
+          : // Captionless media: each bot sees a different file id, so only the
+            // clock can tell that the app's copy and the group copy are one.
+            deduped.find(
+              (k) =>
+                k.senderId === e.senderId &&
+                k.type === e.type &&
+                !String(k.text || '').trim() &&
+                Math.abs((k.ts || 0) - (e.ts || 0)) < 5000
+            );
+    }
     if (twin) {
       if (twin.viaApp && !e.viaApp) deduped[deduped.indexOf(twin)] = e;
       continue;
