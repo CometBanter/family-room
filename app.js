@@ -112,6 +112,9 @@ async function ensureChatId(force = false) {
  * Send a text message to the family Telegram group.
  */
 function senderPrefix() {
+  // With their own bot the name is already on the message; only the shared
+  // family bot needs the text prefix to say who sent it.
+  if (state.config && state.config.personalToken) return '';
   const name = (state.prefs.profileName || '').trim();
   return name ? `${name}: ` : '';
 }
