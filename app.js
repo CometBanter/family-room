@@ -35,8 +35,16 @@ async function workerFetch(path, options = {}) {
     data = null;
   }
   if (!res.ok) {
-    const err = new Error((data && (data.error || data.detail)) || `Worker error ${res.status}`);
+    const code = (data && (data.error || data.detail)) || `http_${res.status}`;
+    const friendly = {
+      not_approved: t('errNotApproved'),
+      unauthorized: t('errDeviceReset'),
+      bad_request: t('errBadRequest'),
+      not_found: t('errWorkerOld')
+    }[code] || code;
+    const err = new Error(friendly);
     err.status = res.status;
+    err.code = code;
     err.data = data;
     throw err;
   }
@@ -61,7 +69,8 @@ async function tgCall(method, payload, isForm = false) {
   }
   const data = await res.json().catch(() => null);
   if (!data || !data.ok) {
-    throw new Error((data && data.description) || `Telegram error ${res.status}`);
+    const why = (data && data.description) || `HTTP ${res.status}`;
+    throw new Error(`${method}: ${why}`);
   }
   return data.result;
 }
@@ -726,6 +735,10 @@ const I18N = {
     linkTitlePlaceholder: 'What is the link about?',
     partLabel: 'Part',
     emptyChat: 'No messages yet. Say hi to the family.',
+    errNotApproved: 'This device is not approved yet. Ask the family admin to accept it.',
+    errDeviceReset: 'This device lost its approval. Open setup again and rejoin.',
+    errBadRequest: 'The worker rejected this request.',
+    errWorkerOld: 'The worker is out of date. Redeploy it.',
     attachLink: 'Share link',
     attachLinkSub: 'Add a tappable card',
     attachDevice: 'From device',
@@ -828,7 +841,7 @@ const I18N = {
     simulateApproveBtn: 'Simulate admin accept',
     approvedToast: 'Approved! Welcome to Family Room.',
     editSetupBtn: 'Edit details',
-    whoAreYou: 'Already in Family Room? Pick yourself',
+    whoAreYou: 'Already in Family Room? (optional) Pick yourself',
     connectEnter: 'Connect & Request Access'
   },
   ar: {
@@ -1969,6 +1982,14 @@ function bindGlobalEvents() {
 
   // Setup profile name live initial update
   document.getElementById('setup-name').addEventListener('input', () => {
+    if (state.setupExisting) {
+      const picked = state.setupProfiles.find((p) => `profile:${p.name}` === state.setupSelectedMember);
+      if (!picked || picked.name !== document.getElementById('setup-name').value.trim()) {
+        state.setupExisting = false;
+        state.setupSelectedMember = '';
+        renderSetupMemberChips();
+      }
+    }
     const err = document.getElementById('setup-name-error');
     if (err.textContent) {
       err.textContent = '';
