@@ -97,11 +97,22 @@ async function ensureChatId(force = false) {
 /**
  * Send a text message to the family Telegram group.
  */
+function senderPrefix() {
+  const name = (state.prefs.profileName || '').trim();
+  return name ? `${name}: ` : '';
+}
+
+function prefixed(text) {
+  const body = (text || '').trim();
+  const prefix = senderPrefix();
+  return prefix + body;
+}
+
 async function sendMessage(payload) {
   const chatId = await ensureChatId();
   const result = await tgCall('sendMessage', {
     chat_id: chatId,
-    text: payload.text,
+    text: prefixed(payload.text),
     link_preview_options: { is_disabled: false }
   });
   return { ok: true, remoteId: String(result.message_id), deliveredAt: Date.now() };
@@ -138,7 +149,7 @@ async function sendAlbum(chatId, kind, items, caption) {
 async function sendMedia(payload, onProgress = () => {}) {
   const msg = payload.message || {};
   const chatId = await ensureChatId();
-  const caption = (msg.caption || '').trim();
+  const caption = prefixed((msg.caption || '').trim());
 
   if (msg.type === 'photos') {
     const items = (msg.media || []).filter((p) => p.blob);
@@ -360,6 +371,10 @@ async function loadMessages(options = {}) {
   if (!state.config || state.prefs.approvalStatus !== 'approved') return cached;
   try {
     const data = await workerFetch('/history?limit=200');
+    if (data.chatId && state.config && state.config.chatId !== data.chatId) {
+      state.config = { ...state.config, chatId: data.chatId };
+      await saveConfig(state.config.botToken, state.config.workerUrl, data.chatId);
+    }
     const remote = diaryToMessages(data.messages || []);
     return mergeMessages(cached, remote);
   } catch {
@@ -524,7 +539,8 @@ async function requestJoinApproval(payload) {
       deviceId: state.prefs.deviceId,
       deviceKey: state.prefs.deviceKey,
       name: payload.name,
-      avatar: payload.avatarDataUrl || null
+      avatar: payload.avatarDataUrl || null,
+      existing: Boolean(state.setupExisting)
     })
   });
 }
@@ -754,7 +770,7 @@ const I18N = {
     simulateApproveBtn: 'Simulate admin accept',
     approvedToast: 'Approved! Welcome to Family Room.',
     editSetupBtn: 'Edit details',
-    whoAreYou: 'Link to family member',
+    whoAreYou: 'Already in Family Room? Pick yourself',
     connectEnter: 'Connect & Request Access'
   },
   ar: {
@@ -1021,6 +1037,8 @@ const state = {
   deferredInstallPrompt: null,
   isInstalled: false,
   setupSelectedMember: '',
+  setupProfiles: [],
+  setupExisting: false,
   pollTimer: null,
   approvalTimer: null,
   voiceRecorder: null,
@@ -1562,6 +1580,10 @@ async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
   try {
     const data = await workerFetch('/history?limit=200');
+    if (data.chatId && state.config && state.config.chatId !== data.chatId) {
+      state.config = { ...state.config, chatId: data.chatId };
+      await saveConfig(state.config.botToken, state.config.workerUrl, data.chatId);
+    }
     const remote = diaryToMessages(data.messages || []);
     if (!remote.length) return;
     const next = mergeMessages(state.messages, remote);
@@ -1644,6 +1666,7 @@ function showSetupScreen(mode = 'form') {
 
   renderSetupMemberChips();
   updateSetupAvatarPreview();
+  loadSetupProfiles();
 }
 
 function updateSetupAvatarPreview() {
@@ -1736,27 +1759,67 @@ function updateApprovalView() {
   }
 }
 
+async function loadSetupProfiles() {
+  const tokenEl = document.getElementById('setup-token');
+  const workerEl = document.getElementById('setup-worker');
+  if (!tokenEl || !workerEl) return;
+  const token = tokenEl.value.trim();
+  const worker = workerEl.value.trim();
+  if (!validateBotToken(token) || !validateWorkerUrl(worker)) {
+    state.setupProfiles = [];
+    renderSetupMemberChips();
+    return;
+  }
+  try {
+    const res = await fetch(`${worker.replace(/\/+$/, '')}/profiles`, {
+      headers: { authorization: `Bearer ${token}` }
+    });
+    const data = await res.json();
+    state.setupProfiles = (data && Array.isArray(data.profiles)) ? data.profiles : [];
+  } catch {
+    state.setupProfiles = [];
+  }
+  renderSetupMemberChips();
+}
+
 function renderSetupMemberChips() {
   const host = document.getElementById('setup-member-chips');
   if (!host) return;
   host.innerHTML = '';
+
+  const list = state.setupProfiles.map((p, i) => ({
+    id: `profile:${p.name}`,
+    name: p.name,
+    nameAr: p.name,
+    initials: firstInitialOf(p.name, 'F'),
+    initialsAr: firstInitialOf(p.name, 'F'),
+    bg: MEMBER_PALETTE[i % MEMBER_PALETTE.length].bg
+  }));
+
   const block = host.closest('.setup-member-pick');
-  if (block) block.classList.toggle('hidden', FAMILY_MEMBERS.length === 0);
-  FAMILY_MEMBERS.forEach((m) => {
+  if (block) block.classList.toggle('hidden', list.length === 0);
+  if (list.length === 0) return;
+
+  list.forEach((m) => {
     const chip = el('button', `member-chip ripple ${state.setupSelectedMember === m.id ? 'selected' : ''}`);
     chip.type = 'button';
     chip.setAttribute('role', 'radio');
     chip.setAttribute('aria-checked', String(state.setupSelectedMember === m.id));
-    const dot = el('span', 'member-dot-avatar', state.prefs.lang === 'ar' ? m.initialsAr : m.initials);
+    const dot = el('span', 'member-dot-avatar', m.initials);
     dot.style.background = m.bg;
-    chip.append(dot, el('span', '', state.prefs.lang === 'ar' ? m.nameAr : m.name));
+    chip.append(dot, el('span', '', m.name));
     chip.addEventListener('click', () => {
       haptic(8);
       state.setupSelectedMember = m.id;
+      state.setupExisting = true;
       const nameInput = document.getElementById('setup-name');
-      if (nameInput && !nameInput.value.trim()) {
-        updateSetupAvatarPreview();
+      if (nameInput) {
+        nameInput.value = m.name;
+        nameInput.closest('.m3-input-wrap').classList.remove('invalid');
+        document.getElementById('setup-name-error').textContent = '';
       }
+      state.setupAvatarDataUrl = null;
+      updateSetupAvatarPreview();
       renderSetupMemberChips();
     });
     host.appendChild(chip);
@@ -1804,6 +1867,12 @@ function bindGlobalEvents() {
   };
   document.getElementById('setup-lang-toggle').addEventListener('click', handleSetupLangToggle);
   document.getElementById('approval-lang-toggle').addEventListener('click', handleSetupLangToggle);
+
+  // Credentials change -> offer the approved profiles already in the room
+  ['setup-token', 'setup-worker'].forEach((id) => {
+    const inputEl = document.getElementById(id);
+    if (inputEl) inputEl.addEventListener('change', () => loadSetupProfiles());
+  });
 
   // Setup profile name live initial update
   document.getElementById('setup-name').addEventListener('input', () => {
@@ -2665,6 +2734,7 @@ async function processOutboxItem(entry) {
     await dbPut('outbox', entry);
     syncMessageStatus(entry.id, 'failed');
     haptic([24, 30, 24]);
+    showSnackbar(entry.error);
     updateQueueBanner();
     refreshQueueSheetIfOpen();
   }
