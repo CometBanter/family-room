@@ -1739,7 +1739,7 @@ async function refreshFromWorker() {
     renderDesktopRail();
     if (state.activeTab === 'memories') renderMemories();
   } catch (err) {
-    if (err && err.code === 'not_approved') {
+    if (err && (err.code === 'not_approved' || err.code === 'unauthorized')) {
       handleDeviceRevoked();
     }
     // otherwise offline: keep showing what we have
@@ -1850,15 +1850,32 @@ let revokeHandled = false;
 async function handleDeviceRevoked() {
   if (revokeHandled || state.prefs.approvalStatus === 'pending') return;
   revokeHandled = true;
+  try {
+    const res = await requestJoinApproval({
+      name: state.prefs.profileName || '',
+      avatarDataUrl: state.prefs.profileAvatar || null
+    });
+    if (res && res.status === 'approved') {
+      const member = res.member || null;
+      if (member && member.name) state.prefs.profileName = member.name;
+      if (member && member.photo) state.prefs.profileAvatar = member.photo;
+      state.prefs.approvalStatus = 'approved';
+      revokeHandled = false;
+      await savePrefs();
+      showAppShell();
+      startMessagePolling();
+      loadMemberPhotos();
+      await refreshFromWorker();
+      return;
+    }
+  } catch {
+    // fall through to the waiting screen
+  }
   state.prefs.approvalStatus = 'pending';
   await savePrefs();
   stopApprovalWatch();
   showSetupScreen('approval');
   startApprovalWatch();
-  requestJoinApproval({
-    name: state.prefs.profileName || '',
-    avatarDataUrl: state.prefs.profileAvatar || null
-  }).catch(() => {});
 }
 
 function startApprovalWatch() {
@@ -2954,7 +2971,7 @@ async function processOutboxItem(entry) {
     await dbPut('outbox', entry);
     syncMessageStatus(entry.id, 'failed');
     haptic([24, 30, 24]);
-    if (err && err.code === 'not_approved') {
+    if (err && (err.code === 'not_approved' || err.code === 'unauthorized')) {
       handleDeviceRevoked();
     } else {
       showSnackbar(entry.error);
