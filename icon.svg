@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="fr-bg" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#14302c"/>
+      <stop offset="55%" stop-color="#22574b"/>
+      <stop offset="100%" stop-color="#357a67"/>
+    </linearGradient>
+    <linearGradient id="fr-emblem" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f2faf6"/>
+      <stop offset="100%" stop-color="#d7ede4"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#fr-bg)"/>
+  <path d="M256 128 L372 222 C378 227 374 236 367 236 L354 236 L354 328 C354 352 334 372 310 372 L212 372 L166 408 C159 414 148 408 148 399 L148 332 C148 330 148 329 148 328 L148 236 L145 236 C138 236 134 227 140 222 Z" fill="url(#fr-emblem)"/>
+  <circle cx="222" cy="264" r="24" fill="#1e4e43"/>
+  <circle cx="290" cy="264" r="24" fill="#1e4e43"/>
+  <path d="M188 328 C188 302 204 294 222 294 C236 294 246 300 256 308 C266 300 276 294 290 294 C308 294 324 302 324 328 Z" fill="#1e4e43"/>
+</svg>

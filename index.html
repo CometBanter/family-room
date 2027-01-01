@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+    <title>Family Room</title>
+    <meta name="description" content="A private, offline-ready Material 3 family messaging app with dynamic colors, bilingual English/Arabic RTL support, and a shared memories gallery." />
+    <meta property="og:title" content="Family Room" />
+    <meta property="og:description" content="A private, offline-ready Material 3 family messaging app with dynamic colors, bilingual English/Arabic RTL support, and a shared memories gallery." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#0d1211" id="meta-theme-color" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Family Room" />
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <!-- First-Run One-Time Setup Screen (shown when IndexedDB has no saved credentials) -->
+    <section id="setup-screen" class="setup-screen hidden" aria-labelledby="setup-title">
+      <div class="setup-backdrop" aria-hidden="true"></div>
+      <div class="setup-card">
+        <div id="setup-form-view">
+          <div class="setup-brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
+              <path d="M32 10 L52 26 C53.2 27 52.5 29 51 29 L48 29 L48 44 C48 48.4 44.4 52 40 52 L24 52 L16.2 58.2 C14.9 59.2 13 58.3 13 56.6 L13 29 C11.5 29 10.8 27 12 26 Z" fill="currentColor" opacity="0.95"/>
+              <circle cx="26" cy="34" r="4" fill="var(--md-primary)"/>
+              <circle cx="38" cy="34" r="4" fill="var(--md-primary)"/>
+              <path d="M20 44.5 C20 40.5 22.8 39 26 39 C28.4 39 30.2 40 32 41.5 C33.8 40 35.6 39 38 39 C41.2 39 44 40.5 44 44.5 Z" fill="var(--md-primary)"/>
+            </svg>
+          </div>
+
+          <div class="setup-lang-row">
+            <button type="button" class="text-chip ripple" id="setup-lang-toggle" aria-label="Switch language">
+              العربية
+            </button>
+          </div>
+
+          <h1 id="setup-title" class="setup-title" data-i18n="setupTitle">Welcome to Family Room</h1>
+          <p class="setup-subtitle" data-i18n="setupSubtitle">
+            Connect your private Telegram bot and Cloudflare worker once. Credentials stay encrypted-in-browser inside IndexedDB and never leave this device.
+          </p>
+
+          <form id="setup-form" class="setup-form" novalidate>
+            <div class="m3-field">
+              <label for="setup-token" class="m3-field-label" data-i18n="botTokenLabel">Telegram Bot Token</label>
+              <div class="m3-input-wrap">
+                <input
+                  type="password"
+                  id="setup-token"
+                  class="m3-input mono"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="1234567890:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+                  aria-describedby="setup-token-error"
+                />
+                <button
+                  type="button"
+                  class="icon-btn eye-btn ripple"
+                  data-toggle-visibility="setup-token"
+                  aria-label="Show or hide bot token"
+                ></button>
+              </div>
+              <p class="m3-field-hint" data-i18n="botTokenHint">Format: 9–12 digits, colon, then 30+ letters/numbers</p>
+              <p class="m3-field-error" id="setup-token-error" role="alert"></p>
+            </div>
+
+            <div class="m3-field">
+              <label for="setup-worker" class="m3-field-label" data-i18n="workerUrlLabel">Cloudflare Worker URL</label>
+              <div class="m3-input-wrap">
+                <input
+                  type="password"
+                  id="setup-worker"
+                  class="m3-input mono"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="https://family-room.example.workers.dev"
+                  aria-describedby="setup-worker-error"
+                />
+                <button
+                  type="button"
+                  class="icon-btn eye-btn ripple"
+                  data-toggle-visibility="setup-worker"
+                  aria-label="Show or hide worker URL"
+                ></button>
+              </div>
+              <p class="m3-field-hint" data-i18n="workerUrlHint">Must start with https:// and point to your worker domain</p>
+              <p class="m3-field-error" id="setup-worker-error" role="alert"></p>
+            </div>
+
+            <div class="setup-section-divider"></div>
+
+            <!-- Your Profile Section -->
+            <div class="profile-setup-section">
+              <h2 class="profile-section-heading" data-i18n="yourProfile">Your profile</h2>
+
+              <div class="avatar-picker-stack">
+                <button
+                  type="button"
+                  id="setup-avatar-picker-btn"
+                  class="avatar-picker-circle ripple"
+                  aria-label="Choose profile picture"
+                >
+                  <span id="setup-avatar-initial" class="avatar-picker-initial">F</span>
+                  <img id="setup-avatar-preview" class="avatar-picker-img hidden" alt="Selected profile preview" />
+                  <span id="setup-avatar-badge" class="avatar-picker-badge" aria-hidden="true"></span>
+                </button>
+
+                <button type="button" id="setup-avatar-skip-btn" class="text-chip avatar-skip-btn ripple" data-i18n="skipPhoto">
+                  Skip
+                </button>
+                <p id="setup-avatar-hint" class="m3-field-hint avatar-picker-hint" data-i18n="photoOptionalHint">
+                  Optional · Default uses your first initial
+                </p>
+              </div>
+
+              <div class="m3-field">
+                <label for="setup-name" class="m3-field-label" data-i18n="profileNameLabel">Your name</label>
+                <div class="m3-input-wrap">
+                  <input
+                    type="text"
+                    id="setup-name"
+                    class="m3-input m3-input-text"
+                    autocomplete="name"
+                    maxlength="32"
+                    placeholder="Your name"
+                    data-i18n-placeholder="profileNamePlaceholder"
+                    aria-describedby="setup-name-error"
+                  />
+                </div>
+                <p class="m3-field-error" id="setup-name-error" role="alert"></p>
+              </div>
+            </div>
+
+            <div class="setup-member-pick">
+              <span class="m3-field-label" data-i18n="whoAreYou">Link to family member</span>
+              <div id="setup-member-chips" class="member-chip-row" role="radiogroup" aria-label="Choose your family member profile"></div>
+            </div>
+
+            <button type="submit" class="m3-btn m3-btn-filled setup-submit ripple" id="setup-submit">
+              <span data-i18n="connectEnter">Connect & Request Access</span>
+              <span class="btn-icon-end" id="setup-submit-arrow" aria-hidden="true"></span>
+            </button>
+          </form>
+        </div>
+
+        <!-- Waiting for Approval State -->
+        <div id="setup-approval-view" class="setup-approval-view hidden" aria-live="polite">
+          <div class="setup-lang-row">
+            <button type="button" class="text-chip ripple" id="approval-lang-toggle" aria-label="Switch language">
+              العربية
+            </button>
+          </div>
+
+          <div class="approval-ring-wrap">
+            <div class="approval-ring" aria-hidden="true"></div>
+            <div id="approval-avatar" class="approval-avatar-circle">
+              <span id="approval-avatar-initial" class="avatar-picker-initial">F</span>
+              <img id="approval-avatar-img" class="avatar-picker-img hidden" alt="Your profile picture" />
+            </div>
+          </div>
+
+          <h1 class="setup-title approval-title" data-i18n="waitingApprovalTitle">Waiting for approval</h1>
+          <p id="approval-user-name" class="approval-user-name"></p>
+          <p class="setup-subtitle approval-note" data-i18n="waitingApprovalNote">
+            Your request has been sent. The family admin has to accept before you can enter Family Room.
+          </p>
+
+          <div class="approval-actions">
+            <button type="button" class="m3-btn m3-btn-filled ripple" id="approval-check-btn" data-i18n="checkStatusBtn">
+              Check approval status
+            </button>
+            <button type="button" class="m3-btn m3-btn-outlined ripple" id="approval-edit-btn" data-i18n="editSetupBtn">
+              Edit details
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Application Shell -->
+    <div id="app-shell" class="app-shell hidden">
+      <!-- Desktop Ambient Family Sidebar (visible >= 960px for spacious layout) -->
+      <aside class="desktop-rail" aria-label="Family Room overview">
+        <div class="rail-header">
+          <div class="rail-logo" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="28" height="28" fill="none">
+              <path d="M32 10 L52 26 C53.2 27 52.5 29 51 29 L48 29 L48 44 C48 48.4 44.4 52 40 52 L24 52 L16.2 58.2 C14.9 59.2 13 58.3 13 56.6 L13 29 C11.5 29 10.8 27 12 26 Z" fill="currentColor"/>
+              <circle cx="26" cy="34" r="4" fill="var(--md-primary-container)"/>
+              <circle cx="38" cy="34" r="4" fill="var(--md-primary-container)"/>
+            </svg>
+          </div>
+          <div>
+            <h2 class="rail-title" data-i18n="appName">Family Room</h2>
+            <p class="rail-meta" id="rail-member-summary">5 members</p>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <p class="rail-label" data-i18n="familyMembers">Family Members</p>
+          <ul id="rail-members-list" class="rail-members"></ul>
+        </div>
+
+        <div class="rail-section rail-controls">
+          <button type="button" class="rail-action-row ripple" id="rail-queue-btn">
+            <span class="rail-action-icon" id="rail-queue-icon" aria-hidden="true"></span>
+            <span class="rail-action-text">
+              <strong data-i18n="outboxTitle">Outbox queue</strong>
+              <small id="rail-queue-sub">All messages sent</small>
+            </span>
+          </button>
+
+          <div class="rail-action-row" id="rail-offline-status">
+            <span class="rail-action-icon" id="rail-offline-icon" aria-hidden="true"></span>
+            <span class="rail-action-text">
+              <strong id="rail-offline-title">Connection</strong>
+              <small id="rail-offline-sub">Online · Auto-sync active</small>
+            </span>
+          </div>
+        </div>
+
+        <div class="rail-footer">
+          <div id="rail-install-slot"></div>
+        </div>
+      </aside>
+
+      <!-- Main App Stage -->
+      <main class="app-stage">
+        <!-- Top App Bar (adapts per active screen) -->
+        <header class="top-bar" id="top-bar">
+          <div class="top-bar-start">
+            <div class="avatar-cluster" id="header-avatar-cluster" aria-hidden="true"></div>
+            <div class="top-bar-titles">
+              <h1 class="top-bar-title" id="top-bar-title">Family Room</h1>
+              <p class="top-bar-subtitle" id="top-bar-subtitle">5 members</p>
+            </div>
+          </div>
+
+          <div class="top-bar-actions">
+            <button
+              type="button"
+              class="icon-btn ripple"
+              id="header-install-btn"
+              aria-label="Install app"
+              hidden
+            ></button>
+          </div>
+        </header>
+
+        <!-- Queued / Offline Banner (tappable to open Queue Sheet) -->
+        <button
+          type="button"
+          id="queue-banner"
+          class="queue-banner ripple hidden"
+          aria-live="polite"
+        >
+          <span class="queue-banner-icon" id="queue-banner-icon" aria-hidden="true"></span>
+          <span class="queue-banner-text" id="queue-banner-text"></span>
+          <span class="queue-banner-action" data-i18n="viewQueue">View queue</span>
+        </button>
+
+        <!-- Screen Container (animated horizontal slides) -->
+        <div class="screens-viewport" id="screens-viewport">
+          <!-- SCREEN 1: CHATS -->
+          <section id="screen-chats" class="screen active" data-screen="chats" aria-label="Chats">
+            <div id="chat-scroll" class="chat-scroll" role="log" aria-live="polite">
+              <div id="chat-messages" class="chat-messages"></div>
+            </div>
+
+            <!-- Scroll to bottom floating pill -->
+            <button type="button" id="scroll-bottom-btn" class="fab-mini hidden ripple" aria-label="Scroll to latest messages"></button>
+
+            <!-- Recording overlay bar inside composer when recording a voice note -->
+            <div class="composer-shell">
+              <div id="recording-bar" class="recording-bar hidden" role="status" aria-live="polite">
+                <button type="button" class="icon-btn ripple danger-icon" id="record-cancel-btn" aria-label="Cancel recording"></button>
+                <div class="recording-center">
+                  <span class="rec-wave" id="rec-live-wave" aria-hidden="true"></span>
+                  <span class="rec-timer tabular" id="rec-timer">0:00</span>
+                </div>
+                <button type="button" class="m3-btn m3-btn-filled rec-send-btn ripple" id="record-send-btn" aria-label="Send voice note"></button>
+              </div>
+
+              <form id="chat-composer" class="chat-composer" autocomplete="off">
+                <button type="button" class="icon-btn ripple" id="btn-attach" aria-label="Attach media or link"></button>
+                <button type="button" class="icon-btn ripple" id="btn-camera" aria-label="Take a photo snapshot"></button>
+                <div class="composer-input-wrap">
+                  <textarea
+                    id="chat-input"
+                    class="composer-input"
+                    rows="1"
+                    placeholder="Message Family Room..."
+                    data-i18n-placeholder="messagePlaceholder"
+                    aria-label="Message"
+                  ></textarea>
+                </div>
+                <button type="button" class="composer-action-btn ripple" id="btn-mic-send" aria-label="Record voice note"></button>
+              </form>
+            </div>
+          </section>
+
+          <!-- SCREEN 2: MEMORIES -->
+          <section id="screen-memories" class="screen" data-screen="memories" aria-label="Memories">
+            <div class="filter-bar-wrap">
+              <div class="filter-chips" id="memories-filters" role="tablist" aria-label="Filter memories"></div>
+            </div>
+            <div id="memories-scroll" class="memories-scroll">
+              <div id="memories-content" class="memories-content"></div>
+            </div>
+          </section>
+
+          <!-- SCREEN 3: SETTINGS -->
+          <section id="screen-settings" class="screen" data-screen="settings" aria-label="Settings">
+            <div class="settings-scroll">
+              <div class="settings-content" id="settings-content"></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Fixed Material 3 Bottom Navigation Bar (3 Tabs + Sliding Active Indicator) -->
+        <nav class="bottom-nav" id="bottom-nav" aria-label="Main navigation">
+          <div class="bottom-nav-inner">
+            <button type="button" class="nav-tab active ripple" data-tab="chats" aria-selected="true">
+              <span class="nav-indicator-wrap">
+                <span class="nav-indicator" aria-hidden="true"></span>
+                <span class="nav-icon" data-nav-icon="chats" aria-hidden="true"></span>
+                <span class="nav-badge hidden" id="nav-queue-badge"></span>
+              </span>
+              <span class="nav-label" data-i18n="tabChats">Chats</span>
+            </button>
+
+            <button type="button" class="nav-tab ripple" data-tab="memories" aria-selected="false">
+              <span class="nav-indicator-wrap">
+                <span class="nav-indicator" aria-hidden="true"></span>
+                <span class="nav-icon" data-nav-icon="memories" aria-hidden="true"></span>
+              </span>
+              <span class="nav-label" data-i18n="tabMemories">Memories</span>
+            </button>
+
+            <button type="button" class="nav-tab ripple" data-tab="settings" aria-selected="false">
+              <span class="nav-indicator-wrap">
+                <span class="nav-indicator" aria-hidden="true"></span>
+                <span class="nav-icon" data-nav-icon="settings" aria-hidden="true"></span>
+              </span>
+              <span class="nav-label" data-i18n="tabSettings">Settings</span>
+            </button>
+          </div>
+        </nav>
+      </main>
+    </div>
+
+    <!-- Bottom Sheet Backdrop & Generic Sheet Container (Queue, Attach, Confirm, Link Preview, iOS Install) -->
+    <div id="sheet-overlay" class="sheet-overlay hidden" aria-hidden="true">
+      <div class="sheet-backdrop" id="sheet-backdrop"></div>
+      <div class="bottom-sheet" id="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div class="sheet-handle-wrap"><div class="sheet-handle"></div></div>
+        <div class="sheet-header">
+          <h2 class="sheet-title" id="sheet-title"></h2>
+          <button type="button" class="icon-btn ripple" id="sheet-close-btn" aria-label="Close"></button>
+        </div>
+        <div class="sheet-body" id="sheet-body"></div>
+      </div>
+    </div>
+
+    <!-- Fullscreen Media Lightbox / Chained Multi-Part Video Player -->
+    <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Media preview">
+      <div class="lightbox-top">
+        <div class="lightbox-meta">
+          <strong id="lightbox-sender"></strong>
+          <span id="lightbox-timestamp" class="tabular"></span>
+        </div>
+        <button type="button" class="icon-btn lightbox-icon-btn ripple" id="lightbox-close" aria-label="Close preview"></button>
+      </div>
+      <div class="lightbox-stage" id="lightbox-stage"></div>
+      <div class="lightbox-bottom" id="lightbox-bottom"></div>
+    </div>
+
+    <!-- Circular Profile Picture Crop Modal -->
+    <div id="avatar-crop-modal" class="crop-modal hidden" role="dialog" aria-modal="true" aria-labelledby="crop-modal-title">
+      <div class="sheet-backdrop" id="crop-backdrop"></div>
+      <div class="crop-dialog">
+        <div class="sheet-header">
+          <h2 class="sheet-title" id="crop-modal-title" data-i18n="cropPhotoTitle">Crop profile photo</h2>
+          <button type="button" class="icon-btn ripple" id="crop-close-btn" aria-label="Close"></button>
+        </div>
+        <div class="crop-body">
+          <p class="m3-field-hint crop-instruction" data-i18n="cropInstruction">Drag to reposition and use the slider to zoom.</p>
+          <div class="crop-stage" id="crop-stage">
+            <img id="crop-image" class="crop-image" alt="Image to crop" draggable="false" />
+            <div class="crop-circle-mask" aria-hidden="true"></div>
+          </div>
+          <label class="crop-zoom-row" for="crop-zoom">
+            <span data-i18n="zoomLabel">Zoom</span>
+            <input type="range" id="crop-zoom" min="1" max="3" step="0.02" value="1" />
+          </label>
+          <div class="crop-actions">
+            <button type="button" class="m3-btn m3-btn-outlined ripple" id="crop-cancel-btn" data-i18n="cancel">Cancel</button>
+            <button type="button" class="m3-btn m3-btn-filled ripple" id="crop-save-btn" data-i18n="usePhotoBtn">Use photo</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Hidden real file input for Attach, Camera & Profile Avatar -->
+    <input type="file" id="file-picker" multiple hidden />
+    <input type="file" id="camera-picker" accept="image/*" capture="environment" hidden />
+    <input type="file" id="avatar-picker" accept="image/*" hidden />
+
+    <!-- Snackbar / Toast Container -->
+    <div id="snackbar" class="snackbar hidden" role="status" aria-live="polite"></div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

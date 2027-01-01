@@ -1,0 +1,4335 @@
+/* Family Room — Pure Vanilla JavaScript (Zero External Frameworks) */
+
+/* ============================================================================
+   BACKEND — Telegram Bot API (direct) + Cloudflare Worker
+   Sending goes straight from this device to Telegram with the bot token from
+   setup. History, approval and push registration go through the worker.
+   ============================================================================ */
+
+// The deployed worker. This is the default value shown in setup.
+const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
+const TG_API = 'https://api.telegram.org';
+
+function workerBase() {
+  const url = (state.config && state.config.workerUrl) || DEFAULT_WORKER_URL;
+  return String(url).replace(/\/+$/, '');
+}
+
+function deviceHeaders() {
+  return {
+    'content-type': 'application/json',
+    'x-device-id': state.prefs.deviceId || '',
+    'x-device-key': state.prefs.deviceKey || ''
+  };
+}
+
+async function workerFetch(path, options = {}) {
+  const res = await fetch(workerBase() + path, {
+    ...options,
+    headers: { ...deviceHeaders(), ...(options.headers || {}) }
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error((data && (data.error || data.detail)) || `Worker error ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function tgCall(method, payload, isForm = false) {
+  const token = state.config && state.config.botToken;
+  if (!token) throw new Error(t('invalidToken'));
+  const init = { method: 'POST' };
+  if (isForm) {
+    init.body = payload;
+  } else {
+    init.headers = { 'content-type': 'application/json' };
+    init.body = JSON.stringify(payload);
+  }
+  let res;
+  try {
+    res = await fetch(`${TG_API}/bot${token}/${method}`, init);
+  } catch {
+    throw new Error(t('uploadFailed'));
+  }
+  const data = await res.json().catch(() => null);
+  if (!data || !data.ok) {
+    throw new Error((data && data.description) || `Telegram error ${res.status}`);
+  }
+  return data.result;
+}
+
+function randomHex(bytes) {
+  const b = new Uint8Array(bytes);
+  crypto.getRandomValues(b);
+  return Array.from(b).map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+async function ensureDeviceIdentity() {
+  if (!state.prefs.deviceId || !state.prefs.deviceKey) {
+    state.prefs.deviceId = randomHex(16);
+    state.prefs.deviceKey = randomHex(32);
+    await savePrefs();
+  }
+}
+
+// The worker tells us which Telegram group the bot lives in.
+async function ensureChatId(force = false) {
+  if (!force && state.config && state.config.chatId) return state.config.chatId;
+  const session = await workerFetch('/session');
+  if (!session || !session.chatId) {
+    const err = new Error(t('noGroupYet'));
+    err.code = 'no_group';
+    throw err;
+  }
+  state.config = { ...state.config, chatId: session.chatId };
+  await saveConfig(state.config.botToken, state.config.workerUrl, session.chatId);
+  return session.chatId;
+}
+
+/**
+ * Send a text message to the family Telegram group.
+ */
+async function sendMessage(payload) {
+  const chatId = await ensureChatId();
+  const result = await tgCall('sendMessage', {
+    chat_id: chatId,
+    text: payload.text,
+    link_preview_options: { is_disabled: false }
+  });
+  return { ok: true, remoteId: String(result.message_id), deliveredAt: Date.now() };
+}
+
+function fileExtOf(name = '', mime = '') {
+  const fromName = name.includes('.') ? name.split('.').pop().toLowerCase() : '';
+  if (fromName) return fromName;
+  if (mime.includes('pdf')) return 'pdf';
+  if (mime.startsWith('image/')) return mime.split('/')[1];
+  return 'bin';
+}
+
+async function sendAlbum(chatId, kind, items, caption) {
+  const fd = new FormData();
+  fd.append('chat_id', chatId);
+  const media = items.map((item, i) => {
+    const key = `file${i}`;
+    const ext = kind === 'photo' ? 'jpg' : fileExtOf(item.fileName || '', item.blob.type);
+    fd.append(key, item.blob, item.fileName || `${kind}-${i + 1}.${ext}`);
+    const entry = { type: kind, media: `attach://${key}` };
+    if (i === 0 && caption) entry.caption = caption;
+    if (kind === 'video') entry.supports_streaming = true;
+    return entry;
+  });
+  fd.append('media', JSON.stringify(media));
+  await tgCall('sendMediaGroup', fd, true);
+}
+
+/**
+ * Upload photos, videos, multi-part videos, voice notes, documents.
+ * payload.message is the local message object (it carries the file blobs).
+ */
+async function sendMedia(payload, onProgress = () => {}) {
+  const msg = payload.message || {};
+  const chatId = await ensureChatId();
+  const caption = (msg.caption || '').trim();
+
+  if (msg.type === 'photos') {
+    const items = (msg.media || []).filter((p) => p.blob);
+    if (!items.length) throw new Error(t('uploadFailed'));
+    onProgress(12);
+    if (items.length === 1) {
+      const fd = new FormData();
+      fd.append('chat_id', chatId);
+      fd.append('photo', items[0].blob, items[0].fileName || 'photo.jpg');
+      if (caption) fd.append('caption', caption);
+      onProgress(55);
+      await tgCall('sendPhoto', fd, true);
+    } else {
+      await sendAlbum(chatId, 'photo', items, caption);
+    }
+    onProgress(100);
+    return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now() };
+  }
+
+  if (msg.type === 'video') {
+    const parts = (msg.parts || []).filter((p) => p.blob);
+    if (!parts.length) throw new Error(t('uploadFailed'));
+    onProgress(12);
+    if (parts.length === 1) {
+      const fd = new FormData();
+      fd.append('chat_id', chatId);
+      fd.append('video', parts[0].blob, parts[0].fileName || 'video.mp4');
+      if (caption) fd.append('caption', caption);
+      fd.append('supports_streaming', 'true');
+      if (parts[0].duration) fd.append('duration', String(Math.round(parts[0].duration)));
+      onProgress(55);
+      await tgCall('sendVideo', fd, true);
+    } else {
+      await sendAlbum(chatId, 'video', parts, caption);
+    }
+    onProgress(100);
+    return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now() };
+  }
+
+  if (msg.type === 'voice') {
+    if (!msg.blob) throw new Error(t('uploadFailed'));
+    const fd = new FormData();
+    fd.append('chat_id', chatId);
+    fd.append('voice', msg.blob, 'voice.webm');
+    if (msg.duration) fd.append('duration', String(Math.round(msg.duration)));
+    onProgress(50);
+    await tgCall('sendVoice', fd, true);
+    onProgress(100);
+    return { ok: true, remoteId: `voice_${Date.now()}`, deliveredAt: Date.now() };
+  }
+
+  if (msg.type === 'file') {
+    const f = msg.file || {};
+    if (!f.blob) throw new Error(t('uploadFailed'));
+    const fd = new FormData();
+    fd.append('chat_id', chatId);
+    fd.append('document', f.blob, f.name || 'file');
+    if (caption) fd.append('caption', caption);
+    onProgress(50);
+    await tgCall('sendDocument', fd, true);
+    onProgress(100);
+    return { ok: true, remoteId: `doc_${Date.now()}`, deliveredAt: Date.now() };
+  }
+
+  throw new Error(t('uploadFailed'));
+}
+
+function fileUrl(fileId) {
+  if (!fileId) return null;
+  const d = encodeURIComponent(state.prefs.deviceId || '');
+  const k = encodeURIComponent(state.prefs.deviceKey || '');
+  return `${workerBase()}/file/${encodeURIComponent(fileId)}?d=${d}&k=${k}`;
+}
+
+function diaryToMessage(e) {
+  const base = {
+    id: e.id,
+    senderId: e.senderId,
+    senderName: e.senderName,
+    timestamp: e.ts,
+    status: 'sent',
+    remoteId: e.id
+  };
+  if (e.type === 'photo') {
+    return { ...base, type: 'photos', caption: e.text || '', media: [{ objectUrl: fileUrl(e.fileId), label: '', art: 'oliveGarden', seed: 0 }] };
+  }
+  if (e.type === 'video') {
+    return {
+      ...base,
+      type: 'video',
+      caption: e.text || '',
+      objectUrl: fileUrl(e.fileId),
+      parts: [{ title: e.text || t('videoLabel'), duration: e.duration || 0, objectUrl: fileUrl(e.fileId) }]
+    };
+  }
+  if (e.type === 'voice') {
+    return {
+      ...base,
+      type: 'voice',
+      duration: e.duration || 0,
+      waveform: makeWave((e.fileId || '').length % 100, 28),
+      transcript: '',
+      objectUrl: fileUrl(e.fileId)
+    };
+  }
+  if (e.type === 'document') {
+    return {
+      ...base,
+      type: 'file',
+      file: {
+        name: e.fileName || 'file',
+        ext: fileExtOf(e.fileName || '', e.mime || ''),
+        size: e.fileSize || 0,
+        mime: e.mime || 'application/octet-stream',
+        objectUrl: fileUrl(e.fileId)
+      }
+    };
+  }
+  if (e.type === 'link') {
+    let domain = '';
+    try {
+      domain = new URL(e.linkUrl).hostname.replace(/^www\./, '');
+    } catch {
+      domain = e.linkUrl || '';
+    }
+    return {
+      ...base,
+      type: 'link',
+      link: { url: e.linkUrl, title: e.text || domain, snippet: e.text || e.linkUrl, domain, art: 'coastalBlue' }
+    };
+  }
+  return { ...base, type: 'text', text: e.text || '' };
+}
+
+// Merge album parts (photos and multi-part videos) into single messages.
+function diaryToMessages(entries) {
+  const ordered = [...entries].sort((a, b) => a.ts - b.ts || (a.partIndex || 0) - (b.partIndex || 0));
+  const out = [];
+  const albums = new Map();
+  for (const e of ordered) {
+    if (e.mediaGroup && (e.type === 'photo' || e.type === 'video')) {
+      let holder = albums.get(e.mediaGroup);
+      if (!holder) {
+        holder = { album: e.mediaGroup, type: e.type, parts: [] };
+        albums.set(e.mediaGroup, holder);
+        out.push(holder);
+      }
+      holder.parts.push(e);
+      continue;
+    }
+    out.push(e);
+  }
+  return out.map((item) => {
+    if (!item.parts) return diaryToMessage(item);
+    const first = item.parts[0];
+    const base = {
+      id: first.id,
+      senderId: first.senderId,
+      senderName: first.senderName,
+      timestamp: first.ts,
+      status: 'sent',
+      remoteId: first.id,
+      albumId: item.album
+    };
+    if (item.type === 'photo') {
+      return {
+        ...base,
+        type: 'photos',
+        caption: first.text || '',
+        media: item.parts.map((p, i) => ({ objectUrl: fileUrl(p.fileId), label: '', art: 'oliveGarden', seed: i }))
+      };
+    }
+    const parts = item.parts.map((p, i) => ({
+      title: `${t('partLabel')} ${i + 1}`,
+      duration: p.duration || 0,
+      objectUrl: fileUrl(p.fileId)
+    }));
+    return {
+      ...base,
+      type: 'video',
+      caption: first.text || '',
+      objectUrl: parts[0].objectUrl,
+      parts,
+      albumId: item.album
+    };
+  });
+}
+
+function mergeMessages(cached, remote) {
+  const pending = new Set(state.outbox.map((o) => o.id));
+  const local = (cached || []).filter(
+    (m) => pending.has(m.id) || m.status === 'queued' || m.status === 'sending' || m.status === 'failed'
+  );
+  const seen = new Set(remote.map((m) => m.id));
+  const extra = local.filter((m) => !seen.has(m.id));
+  return [...remote, ...extra].sort((a, b) => a.timestamp - b.timestamp);
+}
+
+/**
+ * Load message history for the family group chat from the worker diary.
+ */
+async function loadMessages(options = {}) {
+  const cached = options.cachedMessages || [];
+  if (!state.config || state.prefs.approvalStatus !== 'approved') return cached;
+  try {
+    const data = await workerFetch('/history?limit=200');
+    const remote = diaryToMessages(data.messages || []);
+    return mergeMessages(cached, remote);
+  } catch {
+    return cached;
+  }
+}
+
+async function loadGallery(options = {}) {
+  // BACKEND: wire to Telegram bot
+  const msgs = options.messages || [];
+  const items = [];
+  for (const msg of msgs) {
+    if (msg.type === 'photos') {
+      msg.media.forEach((photo, index) => {
+        items.push({
+          id: `${msg.id}_p${index}`,
+          messageId: msg.id,
+          type: 'photo',
+          senderId: msg.senderId,
+          timestamp: msg.timestamp,
+          caption: photo.label || msg.caption || '',
+          captionAr: photo.labelAr || msg.captionAr || '',
+          art: photo.art,
+          objectUrl: photo.objectUrl || null,
+          siblings: msg.media,
+          siblingIndex: index
+        });
+      });
+    } else if (msg.type === 'video') {
+      items.push({
+        id: `${msg.id}_v`,
+        messageId: msg.id,
+        type: 'video',
+        senderId: msg.senderId,
+        timestamp: msg.timestamp,
+        caption: msg.caption || '',
+        captionAr: msg.captionAr || '',
+        parts: msg.parts || [{ title: msg.caption, titleAr: msg.captionAr, duration: msg.duration || 18, art: msg.art }],
+        totalDuration: (msg.parts || [{ duration: msg.duration || 18 }]).reduce((s, p) => s + p.duration, 0),
+        objectUrl: msg.objectUrl || null
+      });
+    } else if (msg.type === 'link') {
+      items.push({
+        id: `${msg.id}_l`,
+        messageId: msg.id,
+        type: 'link',
+        senderId: msg.senderId,
+        timestamp: msg.timestamp,
+        link: msg.link
+      });
+    } else if (msg.type === 'voice') {
+      items.push({
+        id: `${msg.id}_a`,
+        messageId: msg.id,
+        type: 'voice',
+        senderId: msg.senderId,
+        timestamp: msg.timestamp,
+        duration: msg.duration,
+        waveform: msg.waveform,
+        transcript: msg.transcript,
+        transcriptAr: msg.transcriptAr
+      });
+    } else if (msg.type === 'text') {
+      items.push({
+        id: `${msg.id}_t`,
+        messageId: msg.id,
+        type: 'text',
+        senderId: msg.senderId,
+        timestamp: msg.timestamp,
+        text: msg.text,
+        textAr: msg.textAr
+      });
+    } else if (msg.type === 'file') {
+      items.push({
+        id: `${msg.id}_f`,
+        messageId: msg.id,
+        type: 'file',
+        senderId: msg.senderId,
+        timestamp: msg.timestamp,
+        file: msg.file
+      });
+    }
+  }
+  return items.sort((a, b) => b.timestamp - a.timestamp);
+}
+
+/**
+ * Register this device for push notifications through the worker.
+ */
+async function registerPush(config = {}) {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    return { ok: false, subscribed: false, reason: 'unsupported' };
+  }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    if (!config.enabled) {
+      const existing = await reg.pushManager.getSubscription();
+      if (existing) await existing.unsubscribe().catch(() => {});
+      await workerFetch('/push/subscribe', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId: state.prefs.deviceId, deviceKey: state.prefs.deviceKey, subscription: null })
+      }).catch(() => {});
+      return { ok: true, subscribed: false };
+    }
+    if (typeof Notification === 'undefined') return { ok: false, subscribed: false, reason: 'unsupported' };
+    if (Notification.permission === 'default') {
+      try {
+        await Notification.requestPermission();
+      } catch {
+        // sandboxed iframe
+      }
+    }
+    if (Notification.permission !== 'granted') return { ok: false, subscribed: false, reason: 'denied' };
+
+    const vapid = await workerFetch('/push/vapid').catch(() => null);
+    if (!vapid || !vapid.key) return { ok: false, subscribed: false, reason: 'no_push_key' };
+
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapid.key)
+      });
+    }
+    const raw = sub.toJSON();
+    await workerFetch('/push/subscribe', {
+      method: 'POST',
+      body: JSON.stringify({
+        deviceId: state.prefs.deviceId,
+        deviceKey: state.prefs.deviceKey,
+        subscription: { endpoint: raw.endpoint, keys: raw.keys }
+      })
+    });
+    return { ok: true, subscribed: true };
+  } catch (err) {
+    return { ok: false, subscribed: false, reason: err.message };
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+/**
+ * Submit a join request; the bot DMs the admin with Accept / Decline.
+ */
+async function requestJoinApproval(payload) {
+  await ensureDeviceIdentity();
+  // Hand the worker the bot token once, so the cron poller can run.
+  await workerFetch('/config', {
+    method: 'POST',
+    body: JSON.stringify({ token: (state.config && state.config.botToken) || '' })
+  }).catch(() => null);
+  return await workerFetch('/join', {
+    method: 'POST',
+    body: JSON.stringify({
+      deviceId: state.prefs.deviceId,
+      deviceKey: state.prefs.deviceKey,
+      name: payload.name,
+      avatar: payload.avatarDataUrl || null
+    })
+  });
+}
+
+/**
+ * Poll the current join approval status from the worker.
+ */
+async function checkJoinApproval() {
+  await ensureDeviceIdentity();
+  const data = await workerFetch('/join/status');
+  return { ok: true, status: data.status };
+}
+
+/* ============================================================================
+   CONSTANTS, I18N & FAMILY DATA
+   ============================================================================ */
+
+const DB_NAME = 'family-room-db';
+const DB_VERSION = 1;
+
+// Real members are discovered from the family's messages; nobody is hardcoded.
+const MEMBER_PALETTE = [
+  { color: '#38bdf8', bg: '#0e7490' },
+  { color: '#f472b6', bg: '#be185d' },
+  { color: '#fbbf24', bg: '#b45309' },
+  { color: '#a78bfa', bg: '#6d28d9' },
+  { color: '#34d399', bg: '#047857' },
+  { color: '#fb923c', bg: '#c2410c' },
+  { color: '#22d3ee', bg: '#0e7490' },
+  { color: '#e879f9', bg: '#a21caf' }
+];
+
+let FAMILY_MEMBERS = [];
+
+function makeMember(id, name, index, isSelf = false) {
+  const clean = (name || '').trim() || (isSelf ? 'You' : 'Family');
+  const palette = MEMBER_PALETTE[index % MEMBER_PALETTE.length];
+  return {
+    id,
+    name: clean,
+    nameAr: clean,
+    role: isSelf ? 'You' : '',
+    roleAr: isSelf ? 'أنت' : '',
+    color: palette.color,
+    bg: palette.bg,
+    initials: firstInitialOf(clean, 'F'),
+    initialsAr: firstInitialOf(clean, 'F')
+  };
+}
+
+function syncMembers() {
+  const seen = new Map();
+  const selfId = state.prefs.memberId;
+  if (selfId) {
+    seen.set(selfId, makeMember(selfId, state.prefs.profileName || 'You', 0, true));
+  }
+  for (const m of state.messages) {
+    if (!m.senderId || seen.has(m.senderId)) continue;
+    seen.set(m.senderId, makeMember(m.senderId, m.senderName || '', seen.size));
+  }
+  FAMILY_MEMBERS = Array.from(seen.values());
+  return FAMILY_MEMBERS;
+}
+
+const COLOR_SEEDS = [
+  { id: 'sage', hex: '#2d6e5e', label: 'Sage', labelAr: 'مرمية' },
+  { id: 'harbor', hex: '#2c6291', label: 'Harbor', labelAr: 'بحري' },
+  { id: 'terracotta', hex: '#b35638', label: 'Terracotta', labelAr: 'تيراكوتا' },
+  { id: 'plum', hex: '#7d4b7a', label: 'Plum', labelAr: 'برقوقي' },
+  { id: 'ochre', hex: '#9c6b19', label: 'Ochre', labelAr: 'عنبر' },
+  { id: 'pine', hex: '#3f6e3d', label: 'Pine', labelAr: 'صنوبر' }
+];
+
+const I18N = {
+  en: {
+    appName: 'Family Room',
+    membersCount: '{n} members',
+    familyMembers: 'Family Members',
+    tabChats: 'Chats',
+    tabMemories: 'Memories',
+    tabSettings: 'Settings',
+    setupTitle: 'Welcome to Family Room',
+    setupSubtitle: 'Connect your private Telegram bot and Cloudflare worker once. Credentials are stored strictly in IndexedDB on this device.',
+    botTokenLabel: 'Telegram Bot Token',
+    botTokenHint: 'Format: 6–15 digits, colon, then 30+ letters, numbers, _ or -',
+    workerUrlLabel: 'Cloudflare Worker URL',
+    workerUrlHint: 'Must start with https:// and point to your worker domain',
+    whoAreYou: 'Who are you?',
+    connectEnter: 'Connect & Enter Room',
+    invalidToken: 'Enter a valid Telegram bot token (e.g. 123456789:AAH...)',
+    invalidWorker: 'Enter a valid https:// Cloudflare Worker URL',
+    messagePlaceholder: 'Message Family Room...',
+    viewQueue: 'View queue',
+    offlineBanner: 'Offline · {n} message(s) waiting to send',
+    offlineNoQueue: 'Offline mode · New messages will queue automatically',
+    queuedBanner: '{n} message(s) queued to send',
+    sendingBanner: 'Sending {n} queued message(s)...',
+    outboxTitle: 'Outbox queue',
+    outboxEmpty: 'All messages sent',
+    outboxSwipeHint: 'Swipe an item toward the edge to cancel, or tap Remove.',
+    connectionOnline: 'Online · Auto-sync active',
+    connectionOffline: 'Offline simulation active',
+    simulateOffline: 'Offline mode',
+    simulateOfflineSub: 'Test IndexedDB queueing and auto-send',
+    cancel: 'Cancel',
+    remove: 'Remove',
+    retry: 'Retry',
+    waitingToSend: 'Waiting for connection',
+    uploadingPct: 'Uploading {p}%',
+    uploadFailed: 'Failed to send · Tap Retry',
+    attachTitle: 'Share to Family Room',
+    attachPhotos: 'Photo grid',
+    attachPhotosSub: 'Send a 3-photo moment',
+    attachVideo: 'Short video',
+    attachVideoSub: 'Single clip with duration',
+    attachMultiVideo: 'Multi-part video',
+    attachMultiVideoSub: '3 chained parts played as one',
+    attachCamera: 'Camera',
+    attachCameraSub: 'Take a photo now',
+    noGroupYet: 'Add the bot to your family Telegram group first',
+    joinFailed: 'Could not reach the family worker. Check the worker URL.',
+    declinedToast: 'The family admin declined this device',
+    micDenied: 'Microphone not available on this device',
+    noMembersYet: 'Nobody else has posted yet',
+    linkTitlePlaceholder: 'What is the link about?',
+    partLabel: 'Part',
+    attachLink: 'Share link',
+    attachLinkSub: 'Add a tappable card',
+    attachDevice: 'From device',
+    attachDeviceSub: 'Pick photos, videos, or any file',
+    attachSimulateFail: 'Simulate failed upload',
+    attachSimulateFailSub: 'Test Retry inside Queue sheet',
+    sendLinkTitle: 'Share a link',
+    linkUrlLabel: 'Link URL',
+    linkTitleLabel: 'Title',
+    sendBtn: 'Send',
+    openPreview: 'Link preview',
+    copyLink: 'Copy link',
+    linkCopied: 'Link copied',
+    openExternalNote: 'External links stay previewed inside the app.',
+    today: 'Today',
+    yesterday: 'Yesterday',
+    filterAll: 'All',
+    filterPhotos: 'Photos',
+    filterVideos: 'Videos',
+    filterLinks: 'Links',
+    filterVoice: 'Voice notes',
+    filterFiles: 'Files',
+    filterTexts: 'Texts',
+    fileLabel: 'File',
+    filePreviewTitle: 'Shared file',
+    downloadFile: 'Download file',
+    fileReadyToast: 'Download started',
+    fileMockNote: 'Sample document preview — upload a real file via Attach to download it directly.',
+    memoriesSubtitle: '{n} saved moments',
+    settingsSubtitle: 'Personalize & manage connection',
+    emptyMemories: 'No items in this category yet.',
+    partsBadge: '{n} parts',
+    partProgress: 'Part {c} of {t}',
+    prevPart: 'Prev',
+    nextPart: 'Next',
+    play: 'Play',
+    pause: 'Pause',
+    voiceNote: 'Voice note',
+    settingsIdentity: 'Profile & Appearance',
+    settingsConnection: 'Connection & Sync',
+    settingsStorage: 'Storage & App',
+    memberPickerTitle: 'Family member name',
+    memberPickerSub: 'Messages from this member align to your side',
+    themeLabel: 'Theme',
+    themeDark: 'Dark',
+    themeAmoled: 'AMOLED',
+    themeLight: 'Light',
+    themeSystem: 'System',
+    colorSeedLabel: 'Dynamic color seed',
+    languageLabel: 'Language',
+    notificationsLabel: 'Notifications',
+    notificationsSub: 'Register push alerts through your worker',
+    saveCredentials: 'Save credentials',
+    credentialsSaved: 'Credentials saved to IndexedDB',
+    storageUsage: 'Storage usage',
+    storageSub: '{msgs} messages · {q} queued',
+    clearCache: 'Clear cache',
+    cacheCleared: 'Cache cleared',
+    installApp: 'Install Family Room',
+    installSub: 'Add to your home screen for offline access',
+    installBtn: 'Install',
+    iosInstallBtn: 'How to install',
+    iosGuideTitle: 'Install on iPhone or iPad',
+    iosGuideBody: 'Tap the Share button in Safari, scroll down, then choose Add to Home Screen.',
+    resetConnection: 'Reset connection',
+    resetConnectionSub: 'Clear bot token & worker URL and return to setup',
+    resetConfirmTitle: 'Reset connection?',
+    resetConfirmBody: 'Your saved Telegram bot token and Cloudflare worker URL will be removed from IndexedDB and the first-run setup screen will appear again.',
+    confirmReset: 'Reset',
+    clearCacheConfirmTitle: 'Clear cached assets?',
+    clearCacheConfirmBody: 'This clears cached files and temporary offline assets while keeping your messages and credentials.',
+    snapshotCaption: 'Quick family snapshot',
+    recordingHint: 'Recording voice note...',
+    backOnlineSending: 'Back online · Sending queued messages',
+    sentSuccess: 'All queued messages delivered',
+    itemsCount: '{n} items',
+    youSuffix: 'You',
+    dbLabel: 'IndexedDB',
+    cacheLabel: 'Cache',
+    quotaLabel: 'Quota',
+    photoLabel: 'Photo',
+    videoLabel: 'Video',
+    linkLabel: 'Link',
+    textLabel: 'Message',
+    yourProfile: 'Your profile',
+    profileNameLabel: 'Your name',
+    profileNamePlaceholder: 'Enter your name',
+    invalidName: 'Please enter your name',
+    skipPhoto: 'Skip',
+    photoOptionalHint: 'Optional · Default uses your first initial',
+    usingInitialHint: 'Using your dynamic-color initial avatar',
+    cropPhotoTitle: 'Crop profile photo',
+    cropInstruction: 'Drag to reposition and use the slider to zoom.',
+    zoomLabel: 'Zoom',
+    usePhotoBtn: 'Use photo',
+    waitingApprovalTitle: 'Waiting for approval',
+    waitingApprovalNote: 'Your request has been sent. The family admin has to accept before you can enter Family Room.',
+    checkStatusBtn: 'Check approval status',
+    stillPendingToast: 'Still waiting for the family admin to accept.',
+    simulateApproveBtn: 'Simulate admin accept',
+    approvedToast: 'Approved! Welcome to Family Room.',
+    editSetupBtn: 'Edit details',
+    whoAreYou: 'Link to family member',
+    connectEnter: 'Connect & Request Access'
+  },
+  ar: {
+    appName: 'غرفة العائلة',
+    membersCount: '{n} أفراد',
+    familyMembers: 'أفراد العائلة',
+    tabChats: 'المحادثة',
+    tabMemories: 'الذكريات',
+    tabSettings: 'الإعدادات',
+    setupTitle: 'أهلاً بك في غرفة العائلة',
+    setupSubtitle: 'اربط بوت تيليجرام ورابط Cloudflare Worker مرة واحدة فقط. تُحفظ البيانات محلياً في IndexedDB داخل جهازك.',
+    botTokenLabel: 'رمز بوت تيليجرام (Token)',
+    botTokenHint: 'الصيغة: 6–15 رقماً، نقطتان، ثم 30+ حرفاً أو رقماً',
+    workerUrlLabel: 'رابط Cloudflare Worker',
+    workerUrlHint: 'يجب أن يبدأ بـ https:// ويشير إلى نطاق Worker الخاص بك',
+    whoAreYou: 'من أنت؟',
+    connectEnter: 'اتصال ودخول الغرفة',
+    invalidToken: 'أدخل رمز بوت تيليجرام صحيحاً (مثال: 123456789:AAH...)',
+    invalidWorker: 'أدخل رابط Cloudflare Worker صحيحاً يبدأ بـ https://',
+    messagePlaceholder: 'اكتب رسالة لغرفة العائلة...',
+    viewQueue: 'عرض القائمة',
+    offlineBanner: 'غير متصل · {n} رسائل بانتظار الإرسال',
+    offlineNoQueue: 'وضع عدم الاتصال · ستُحفظ الرسائل الجديدة للإرسال التلقائي',
+    queuedBanner: '{n} رسائل في قائمة الانتظار',
+    sendingBanner: 'جارٍ إرسال {n} رسائل...',
+    outboxTitle: 'قائمة الإرسال',
+    outboxEmpty: 'تم إرسال جميع الرسائل',
+    outboxSwipeHint: 'اسحب العنصر نحو الحافة للإلغاء، أو اضغط حذف.',
+    connectionOnline: 'متصل · المزامنة التلقائية نشطة',
+    connectionOffline: 'محاكاة عدم الاتصال نشطة',
+    simulateOffline: 'وضع عدم الاتصال',
+    simulateOfflineSub: 'اختبر الحفظ في IndexedDB والإرسال التلقائي',
+    cancel: 'إلغاء',
+    remove: 'حذف',
+    retry: 'إعادة المحاولة',
+    waitingToSend: 'بانتظار الاتصال',
+    uploadingPct: 'جارٍ الرفع {p}%',
+    uploadFailed: 'فشل الإرسال · اضغط إعادة المحاولة',
+    attachTitle: 'مشاركة في غرفة العائلة',
+    attachPhotos: 'شبكة صور',
+    attachPhotosSub: 'إرسال لحظة من 3 صور',
+    attachVideo: 'فيديو قصير',
+    attachVideoSub: 'مقطع واحد مع المدة',
+    attachMultiVideo: 'فيديو متعدد الأجزاء',
+    attachMultiVideoSub: '3 أجزاء متصلة تعمل كفيديو واحد',
+    attachCamera: 'الكاميرا',
+    attachCameraSub: 'التقط صورة الآن',
+    noGroupYet: 'أضف البوت إلى مجموعة العائلة في تيليجرام أولاً',
+    joinFailed: 'تعذر الوصول إلى خادم العائلة. تحقق من رابط العامل.',
+    declinedToast: 'رفض مسؤول العائلة هذا الجهاز',
+    micDenied: 'الميكروفون غير متاح على هذا الجهاز',
+    noMembersYet: 'لا أحد نشر رسائل بعد',
+    linkTitlePlaceholder: 'عن ماذا هذا الرابط؟',
+    partLabel: 'الجزء',
+    attachLink: 'مشاركة رابط',
+    attachLinkSub: 'إضافة بطاقة قابلة للضغط',
+    attachDevice: 'من الجهاز',
+    attachDeviceSub: 'اختر صوراً أو فيديو أو أي ملف',
+    attachSimulateFail: 'محاكاة فشل الرفع',
+    attachSimulateFailSub: 'اختبر زر إعادة المحاولة في القائمة',
+    sendLinkTitle: 'مشاركة رابط',
+    linkUrlLabel: 'الرابط',
+    linkTitleLabel: 'العنوان',
+    sendBtn: 'إرسال',
+    openPreview: 'معاينة الرابط',
+    copyLink: 'نسخ الرابط',
+    linkCopied: 'تم نسخ الرابط',
+    openExternalNote: 'تتم معاينة الروابط داخل التطبيق مباشرة.',
+    today: 'اليوم',
+    yesterday: 'أمس',
+    filterAll: 'الكل',
+    filterPhotos: 'الصور',
+    filterVideos: 'الفيديو',
+    filterLinks: 'الروابط',
+    filterVoice: 'الصوتيات',
+    filterFiles: 'الملفات',
+    filterTexts: 'النصوص',
+    fileLabel: 'ملف',
+    filePreviewTitle: 'ملف مشترك',
+    downloadFile: 'تنزيل الملف',
+    fileReadyToast: 'بدأ التنزيل',
+    fileMockNote: 'ملف تجريبي للمعاينة — أرسل ملفاً حقيقياً من زر الإرفاق لتنزيله مباشرة.',
+    memoriesSubtitle: '{n} لحظة محفوظة',
+    settingsSubtitle: 'تخصيص التطبيق وإدارة الاتصال',
+    emptyMemories: 'لا توجد عناصر في هذا القسم بعد.',
+    partsBadge: '{n} أجزاء',
+    partProgress: 'الجزء {c} من {t}',
+    prevPart: 'السابق',
+    nextPart: 'التالي',
+    play: 'تشغيل',
+    pause: 'إيقاف',
+    voiceNote: 'رسالة صوتية',
+    settingsIdentity: 'الملف الشخصي والمظهر',
+    settingsConnection: 'الاتصال والمزامنة',
+    settingsStorage: 'التخزين والتطبيق',
+    memberPickerTitle: 'اسم فرد العائلة',
+    memberPickerSub: 'تظهر رسائل هذا العضو في جانبك من المحادثة',
+    themeLabel: 'السمة',
+    themeDark: 'داكن',
+    themeAmoled: 'AMOLED',
+    themeLight: 'فاتح',
+    themeSystem: 'النظام',
+    colorSeedLabel: 'لون السمة الديناميكي',
+    languageLabel: 'اللغة',
+    notificationsLabel: 'الإشعارات',
+    notificationsSub: 'تفعيل تنبيهات عبر Worker الخاص بك',
+    saveCredentials: 'حفظ البيانات',
+    credentialsSaved: 'تم حفظ البيانات في IndexedDB',
+    storageUsage: 'مساحة التخزين',
+    storageSub: '{msgs} رسالة · {q} في الانتظار',
+    clearCache: 'مسح الذاكرة المؤقتة',
+    cacheCleared: 'تم مسح الذاكرة المؤقتة',
+    installApp: 'تثبيت غرفة العائلة',
+    installSub: 'أضف التطبيق إلى الشاشة الرئيسية للعمل بدون إنترنت',
+    installBtn: 'تثبيت',
+    iosInstallBtn: 'طريقة التثبيت',
+    iosGuideTitle: 'التثبيت على iPhone أو iPad',
+    iosGuideBody: 'اضغط على زر المشاركة في Safari، ثم اختر الإضافة إلى الشاشة الرئيسية.',
+    resetConnection: 'إعادة ضبط الاتصال',
+    resetConnectionSub: 'مسح رمز البوت ورابط Worker والعودة للإعداد الأولي',
+    resetConfirmTitle: 'إعادة ضبط الاتصال؟',
+    resetConfirmBody: 'سيتم مسح رمز بوت تيليجرام ورابط Cloudflare Worker من IndexedDB وإظهار شاشة الإعداد الأولي مجدداً.',
+    confirmReset: 'إعادة ضبط',
+    clearCacheConfirmTitle: 'مسح الملفات المؤقتة؟',
+    clearCacheConfirmBody: 'سيتم مسح ذاكرة التخزين المؤقت مع الاحتفاظ بجميع رسائلك وبيانات الاتصال.',
+    snapshotCaption: 'لقطة عائلية سريعة',
+    recordingHint: 'جارٍ تسجيل رسالة صوتية...',
+    backOnlineSending: 'عاد الاتصال · جارٍ إرسال الرسائل المؤجلة',
+    sentSuccess: 'تم إرسال جميع الرسائل المؤجلة',
+    itemsCount: '{n} عناصر',
+    youSuffix: 'أنت',
+    dbLabel: 'IndexedDB',
+    cacheLabel: 'المؤقتة',
+    quotaLabel: 'السعة',
+    photoLabel: 'صورة',
+    videoLabel: 'فيديو',
+    linkLabel: 'رابط',
+    textLabel: 'رسالة',
+    yourProfile: 'ملفك الشخصي',
+    profileNameLabel: 'اسمك',
+    profileNamePlaceholder: 'أدخل اسمك',
+    invalidName: 'يرجى إدخال اسمك',
+    skipPhoto: 'تخطي',
+    photoOptionalHint: 'اختياري · الافتراضي يستخدم أول حرف من اسمك',
+    usingInitialHint: 'يتم استخدام أول حرف من اسمك بلون السمة',
+    cropPhotoTitle: 'قص الصورة الشخصية',
+    cropInstruction: 'اسحب لإعادة الضبط واستخدم الشريط للتكبير.',
+    zoomLabel: 'تكبير',
+    usePhotoBtn: 'اعتماد الصورة',
+    waitingApprovalTitle: 'بانتظار الموافقة',
+    waitingApprovalNote: 'تم إرسال طلبك. يجب أن يوافق مسؤول العائلة قبل أن تتمكن من دخول غرفة العائلة.',
+    checkStatusBtn: 'التحقق من حالة الطلب',
+    stillPendingToast: 'ما زال الطلب بانتظار موافقة مسؤول العائلة.',
+    simulateApproveBtn: 'محاكاة قبول المسؤول',
+    approvedToast: 'تمت الموافقة! أهلاً بك في غرفة العائلة.',
+    editSetupBtn: 'تعديل البيانات',
+    whoAreYou: 'ربط بأحد أفراد العائلة',
+    connectEnter: 'اتصال وطلب الدخول'
+  }
+};
+
+/* ============================================================================
+   SVG ICON LIBRARY (Material Symbols Rounded aesthetic, 100% offline-safe)
+   ============================================================================ */
+
+const ICONS = {
+  chat: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"/></svg>',
+  chatFilled: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2z"/></svg>',
+  memories: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.5-4.5a2 2 0 0 0-2.8 0L6 18"/></svg>',
+  memoriesFilled: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M19 3H5a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3h14a3 3 0 0 0 3-3V6a3 3 0 0 0-3-3zM8.5 7.5a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM5 18l4.5-5.5 3 3.5 3.5-4.5L19 18H5z"/></svg>',
+  settings: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+  settingsFilled: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>',
+  eye: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
+  eyeOff: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.5 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" y1="2" x2="22" y2="22"/></svg>',
+  attach: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+  camera: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>',
+  mic: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+  send: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>',
+  play: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5.14v14l11-7-11-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
+  clock: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>',
+  checks: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m2 12 5 5L17 7"/><path d="m9 12 5 5L22 9"/></svg>',
+  spinner: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>',
+  alert: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
+  close: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>',
+  wifi: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
+  wifiOff: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M8.5 16.5a5 5 0 0 1 7 0"/><path d="M5 12.85a10 10 0 0 1 5.17-2.69"/><path d="M19 12.85a10 10 0 0 0-2.007-1.523"/><path d="M1.42 9a16 16 0 0 1 4.7-2.88"/><path d="M22.58 9a16 16 0 0 0-12.58-4.5"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>',
+  arrowRight: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>',
+  chevronLeft: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>',
+  chevronRight: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>',
+  chevronDown: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>',
+  link: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+  video: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>',
+  layers: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>',
+  download: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  upload: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>',
+  image: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>',
+  file: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>'
+};
+
+/* ============================================================================
+   GRADIENT ARTWORKS (No external images anywhere!)
+   ============================================================================ */
+
+const ART_PRESETS = {
+  sunsetSea: 'radial-gradient(circle at 72% 28%, rgba(255,214,153,0.92), transparent 36%), linear-gradient(155deg, #c2410c 0%, #9a3412 28%, #4c1d95 68%, #0f172a 100%)',
+  oliveGarden: 'radial-gradient(circle at 22% 18%, rgba(217,249,157,0.5), transparent 44%), linear-gradient(135deg, #1a3a2a 0%, #2f6f4e 48%, #7ba36f 100%)',
+  mintKitchen: 'radial-gradient(circle at 80% 22%, rgba(254,243,199,0.7), transparent 42%), linear-gradient(140deg, #115e59 0%, #0f766e 40%, #b45309 100%)',
+  goldenHour: 'radial-gradient(circle at 50% 62%, rgba(253,224,71,0.85), transparent 42%), linear-gradient(160deg, #451a03 0%, #b45309 50%, #f59e0b 100%)',
+  coastalBlue: 'radial-gradient(circle at 30% 25%, rgba(186,230,253,0.7), transparent 40%), linear-gradient(150deg, #0c4a6e 0%, #0284c7 52%, #0f766e 100%)',
+  twilightPark: 'radial-gradient(circle at 70% 15%, rgba(244,114,182,0.55), transparent 45%), linear-gradient(145deg, #1e1b4b 0%, #4338ca 50%, #0f766e 100%)',
+  warmBakery: 'radial-gradient(circle at 25% 75%, rgba(253,186,116,0.75), transparent 48%), linear-gradient(135deg, #7c2d12 0%, #c2410c 48%, #d97706 100%)',
+  plumNight: 'radial-gradient(circle at 60% 25%, rgba(233,213,255,0.5), transparent 42%), linear-gradient(150deg, #2e1065 0%, #6b21a8 52%, #be185d 100%)',
+  sageCourtyard: 'radial-gradient(circle at 78% 80%, rgba(167,243,208,0.55), transparent 48%), linear-gradient(140deg, #064e3b 0%, #047857 55%, #3f6212 100%)',
+  harborLights: 'radial-gradient(circle at 20% 30%, rgba(125,211,252,0.55), transparent 42%), linear-gradient(160deg, #082f49 0%, #1d4ed8 55%, #312e81 100%)',
+  roseTea: 'radial-gradient(circle at 35% 30%, rgba(254,205,211,0.7), transparent 42%), linear-gradient(145deg, #881337 0%, #be123c 48%, #ea580c 100%)',
+  meadowSky: 'radial-gradient(circle at 80% 18%, rgba(254,249,195,0.65), transparent 40%), linear-gradient(155deg, #0369a1 0%, #0d9488 55%, #4d7c0f 100%)'
+};
+
+function artDecorationSvg(seed = 1) {
+  const shapes = [
+    '<svg viewBox="0 0 240 160" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;opacity:0.2"><circle cx="190" cy="40" r="34" fill="#fff"/><path d="M0 130 Q70 72 140 116 T240 96 L240 160 L0 160 Z" fill="#000"/><path d="M0 144 Q90 105 170 132 T240 120 L240 160 L0 160 Z" fill="#fff"/></svg>',
+    '<svg viewBox="0 0 240 160" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;opacity:0.18"><circle cx="62" cy="52" r="28" fill="#fff"/><circle cx="178" cy="112" r="46" fill="#000"/><rect x="92" y="24" width="60" height="60" rx="18" fill="#fff" transform="rotate(14 122 54)"/></svg>',
+    '<svg viewBox="0 0 240 160" preserveAspectRatio="xMidYMid slice" style="width:100%;height:100%;opacity:0.2"><path d="M0 118 C60 88 120 140 180 96 C206 78 225 84 240 92 L240 160 L0 160 Z" fill="#000"/><circle cx="120" cy="58" r="24" fill="#fff"/><circle cx="120" cy="58" r="40" fill="none" stroke="#fff" stroke-width="2"/></svg>'
+  ];
+  return shapes[seed % shapes.length];
+}
+
+/* ============================================================================
+   APPLICATION STATE
+   ============================================================================ */
+
+const state = {
+  db: null,
+  config: null, // { botToken, workerUrl }
+  prefs: {
+    theme: 'dark', // 'dark' | 'amoled' | 'light' | 'system'
+    colorSeed: 'sage',
+    lang: 'en',
+    memberId: '',
+    profileName: '',
+    profileAvatar: null, // cropped circular data URL or null for default dynamic initial
+    approvalStatus: 'none', // 'none' | 'pending' | 'approved'
+    notifications: true,
+    offlineSim: false
+  },
+  setupAvatarDataUrl: null,
+  cropState: null,
+  messages: [],
+  outbox: [],
+  gallery: [],
+  activeTab: 'chats',
+  memoryFilter: 'all',
+  online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+  isFlushing: false,
+  isRecording: false,
+  recordTimer: null,
+  recordSeconds: 0,
+  recordWave: [],
+  activeVoice: { id: null, playing: false, progress: 0, rafId: null, startedAt: 0, duration: 0 },
+  deferredInstallPrompt: null,
+  isInstalled: false,
+  setupSelectedMember: '',
+  pollTimer: null,
+  approvalTimer: null,
+  voiceRecorder: null,
+  voiceChunks: [],
+  voiceAudio: null,
+  simulateNextFail: false,
+  snackbarTimer: null,
+  lightboxState: null,
+  audioCtx: null,
+  isOfflineEffective() {
+    return !this.online || this.prefs.offlineSim;
+  }
+};
+
+/* ============================================================================
+   UTILITIES (Haptics, Ripple, Formatting, Validation, Safe DOM Helpers)
+   ============================================================================ */
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function haptic(pattern = 8) {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate(pattern);
+    } catch {
+      // Ignore vibrate restrictions
+    }
+  }
+}
+
+function t(key, vars = {}) {
+  const dict = I18N[state.prefs.lang] || I18N.en;
+  let text = dict[key] ?? I18N.en[key] ?? key;
+  for (const [k, v] of Object.entries(vars)) {
+    text = text.replace(`{${k}}`, String(v));
+  }
+  return text;
+}
+
+function getMember(id) {
+  const found = FAMILY_MEMBERS.find((m) => m.id === id);
+  if (found) return found;
+  const msg = state.messages.find((m) => m.senderId === id);
+  return makeMember(id || 'unknown', (msg && msg.senderName) || '', FAMILY_MEMBERS.length);
+}
+
+function memberName(member) {
+  if (member.id === state.prefs.memberId && state.prefs.profileName) {
+    return state.prefs.profileName;
+  }
+  return state.prefs.lang === 'ar' ? member.nameAr : member.name;
+}
+
+function memberRole(member) {
+  return state.prefs.lang === 'ar' ? member.roleAr : member.role;
+}
+
+function firstInitialOf(nameStr, fallback = 'F') {
+  const clean = (nameStr || '').trim();
+  if (!clean) return fallback;
+  return Array.from(clean)[0].toUpperCase();
+}
+
+function memberInitials(member) {
+  if (member.id === state.prefs.memberId && state.prefs.profileName) {
+    return firstInitialOf(state.prefs.profileName, member.initials);
+  }
+  return state.prefs.lang === 'ar' ? member.initialsAr : member.initials;
+}
+
+function applyAvatarToCircle(node, member) {
+  const isMe = member.id === state.prefs.memberId;
+  node.innerHTML = '';
+  if (isMe && state.prefs.profileAvatar) {
+    const img = document.createElement('img');
+    img.src = state.prefs.profileAvatar;
+    img.alt = memberName(member);
+    img.className = 'member-avatar-img';
+    node.style.background = 'transparent';
+    node.appendChild(img);
+  } else if (isMe && state.prefs.profileName) {
+    node.textContent = memberInitials(member);
+    node.style.background = 'var(--md-primary)';
+    node.style.color = 'var(--md-on-primary)';
+  } else {
+    node.textContent = memberInitials(member);
+    node.style.background = member.bg;
+    node.style.color = '#fff';
+  }
+}
+
+function formatTimeOnly(ts) {
+  const locale = state.prefs.lang === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US';
+  return new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).format(new Date(ts));
+}
+
+function formatDayKey(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function formatDayLabel(ts) {
+  const d = new Date(ts);
+  const now = new Date();
+  const todayKey = formatDayKey(now.getTime());
+  const yest = new Date(now.getTime() - 86400000);
+  const yestKey = formatDayKey(yest.getTime());
+  const key = formatDayKey(ts);
+  if (key === todayKey) return t('today');
+  if (key === yestKey) return t('yesterday');
+  const locale = state.prefs.lang === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US';
+  return new Intl.DateTimeFormat(locale, { weekday: 'short', month: 'short', day: 'numeric' }).format(d);
+}
+
+function formatExactDateTime(ts) {
+  const locale = state.prefs.lang === 'ar' ? 'ar-EG-u-nu-latn' : 'en-US';
+  return new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  }).format(new Date(ts));
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(2)} MB`;
+}
+
+function validateBotToken(token) {
+  return /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test((token || '').trim());
+}
+
+function validateWorkerUrl(urlStr) {
+  try {
+    const u = new URL((urlStr || '').trim());
+    const okProtocol = u.protocol === 'https:' || (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1'));
+    return okProtocol && (u.hostname.includes('.') || u.hostname === 'localhost');
+  } catch {
+    return false;
+  }
+}
+
+function safeDomain(urlStr) {
+  try {
+    return new URL(urlStr).hostname.replace(/^www\./, '');
+  } catch {
+    return urlStr || 'link';
+  }
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function setIcon(node, iconName) {
+  node.innerHTML = ICONS[iconName] || '';
+}
+
+function makeArtLayer(artKeyOrCss, seed = 1) {
+  const layer = el('div', 'photo-art-layer');
+  layer.style.background = ART_PRESETS[artKeyOrCss] || artKeyOrCss || ART_PRESETS.oliveGarden;
+  layer.innerHTML = artDecorationSvg(seed);
+  return layer;
+}
+
+function showSnackbar(message) {
+  const bar = document.getElementById('snackbar');
+  if (!bar) return;
+  bar.textContent = message;
+  bar.classList.remove('hidden');
+  clearTimeout(state.snackbarTimer);
+  state.snackbarTimer = setTimeout(() => {
+    bar.classList.add('hidden');
+  }, 2900);
+}
+
+/* Global Ripple Effect */
+document.addEventListener('pointerdown', (e) => {
+  const target = e.target.closest('.ripple');
+  if (!target) return;
+  const rect = target.getBoundingClientRect();
+  const size = Math.max(rect.width, rect.height);
+  const wave = document.createElement('span');
+  wave.className = 'ripple-wave';
+  wave.style.width = `${size}px`;
+  wave.style.height = `${size}px`;
+  wave.style.left = `${e.clientX - rect.left - size / 2}px`;
+  wave.style.top = `${e.clientY - rect.top - size / 2}px`;
+  target.appendChild(wave);
+  setTimeout(() => wave.remove(), 560);
+});
+
+/* Subtle optional audio pulse when playing a voice note */
+function playVoiceChime(freq = 392) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!state.audioCtx) state.audioCtx = new AudioCtx();
+    if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
+    const osc = state.audioCtx.createOscillator();
+    const gain = state.audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, state.audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(freq * 1.12, state.audioCtx.currentTime + 0.14);
+    gain.gain.setValueAtTime(0.0001, state.audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.04, state.audioCtx.currentTime + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.0001, state.audioCtx.currentTime + 0.2);
+    osc.connect(gain);
+    gain.connect(state.audioCtx.destination);
+    osc.start();
+    osc.stop(state.audioCtx.currentTime + 0.22);
+  } catch {
+    // Ignore autoplay blocks
+  }
+}
+
+/* ============================================================================
+   DYNAMIC MATERIAL 3 TONAL COLOR ENGINE
+   Computes harmonious dark, AMOLED, and light palettes from any hex seed.
+   ============================================================================ */
+
+function hexToHsl(hex) {
+  const clean = hex.replace('#', '');
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  let h = 0;
+  let s = 0;
+  const l = (max + min) / 2;
+  if (max !== min) {
+    const d = max - min;
+    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    switch (max) {
+      case r: h = (g - b) / d + (g < b ? 6 : 0); break;
+      case g: h = (b - r) / d + 2; break;
+      case b: h = (r - g) / d + 4; break;
+    }
+    h *= 60;
+  }
+  return { h: Math.round(h), s: Math.round(s * 100), l: Math.round(l * 100) };
+}
+
+function hsl(h, s, l) {
+  return `hsl(${((h % 360) + 360) % 360} ${Math.max(0, Math.min(100, s))}% ${Math.max(0, Math.min(100, l))}%)`;
+}
+
+function resolveThemeMode(themePref) {
+  if (themePref === 'system') {
+    return window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  }
+  return themePref;
+}
+
+function applyThemeAndPalette() {
+  const mode = resolveThemeMode(state.prefs.theme);
+  const seedObj = COLOR_SEEDS.find((s) => s.id === state.prefs.colorSeed) || COLOR_SEEDS[0];
+  const { h, s } = hexToHsl(seedObj.hex);
+  const root = document.documentElement;
+  root.setAttribute('data-theme', mode);
+
+  const satPrimary = Math.max(36, Math.min(62, s + 8));
+  const satNeutral = Math.min(14, Math.max(6, Math.round(s * 0.25)));
+  const hTert = (h + 44) % 360;
+
+  if (mode === 'light') {
+    root.style.setProperty('--md-primary', hsl(h, satPrimary, 34));
+    root.style.setProperty('--md-on-primary', '#ffffff');
+    root.style.setProperty('--md-primary-container', hsl(h, Math.min(68, satPrimary + 6), 88));
+    root.style.setProperty('--md-on-primary-container', hsl(h, satPrimary + 10, 16));
+    root.style.setProperty('--md-secondary', hsl(h, 18, 38));
+    root.style.setProperty('--md-on-secondary', '#ffffff');
+    root.style.setProperty('--md-secondary-container', hsl(h, 24, 90));
+    root.style.setProperty('--md-on-secondary-container', hsl(h, 26, 18));
+    root.style.setProperty('--md-tertiary', hsl(hTert, 38, 36));
+    root.style.setProperty('--md-on-tertiary', '#ffffff');
+    root.style.setProperty('--md-tertiary-container', hsl(hTert, 52, 90));
+    root.style.setProperty('--md-on-tertiary-container', hsl(hTert, 42, 18));
+
+    root.style.setProperty('--md-surface', hsl(h, satNeutral, 97));
+    root.style.setProperty('--md-surface-dim', hsl(h, satNeutral, 93));
+    root.style.setProperty('--md-surface-container-lowest', '#ffffff');
+    root.style.setProperty('--md-surface-container-low', hsl(h, satNeutral, 95));
+    root.style.setProperty('--md-surface-container', hsl(h, satNeutral, 92.5));
+    root.style.setProperty('--md-surface-container-high', hsl(h, satNeutral, 89.5));
+    root.style.setProperty('--md-surface-container-highest', hsl(h, satNeutral, 86));
+    root.style.setProperty('--md-on-surface', hsl(h, 18, 12));
+    root.style.setProperty('--md-on-surface-variant', hsl(h, 12, 34));
+    root.style.setProperty('--md-outline', hsl(h, 10, 50));
+    root.style.setProperty('--md-error', '#b3261e');
+    root.style.setProperty('--md-error-container', '#f9dedc');
+    root.style.setProperty('--md-on-error-container', '#410e0b');
+    root.style.setProperty('--md-warning', '#8c5a00');
+    root.style.setProperty('--md-warning-container', 'rgba(180, 120, 10, 0.14)');
+    document.getElementById('meta-theme-color')?.setAttribute('content', hsl(h, satNeutral, 95));
+  } else {
+    // Dark & AMOLED share rich luminous tonal accents
+    root.style.setProperty('--md-primary', hsl(h, Math.min(72, satPrimary + 10), 74));
+    root.style.setProperty('--md-on-primary', hsl(h, satPrimary + 12, 14));
+    root.style.setProperty('--md-primary-container', hsl(h, satPrimary, 26));
+    root.style.setProperty('--md-on-primary-container', hsl(h, Math.min(78, satPrimary + 14), 89));
+    root.style.setProperty('--md-secondary', hsl(h, 20, 76));
+    root.style.setProperty('--md-on-secondary', hsl(h, 24, 18));
+    root.style.setProperty('--md-secondary-container', hsl(h, 20, 26));
+    root.style.setProperty('--md-on-secondary-container', hsl(h, 26, 86));
+    root.style.setProperty('--md-tertiary', hsl(hTert, 42, 76));
+    root.style.setProperty('--md-on-tertiary', hsl(hTert, 40, 16));
+    root.style.setProperty('--md-tertiary-container', hsl(hTert, 32, 26));
+    root.style.setProperty('--md-on-tertiary-container', hsl(hTert, 48, 88));
+    root.style.setProperty('--md-error', '#ffb4ab');
+    root.style.setProperty('--md-error-container', '#6f1d1d');
+    root.style.setProperty('--md-on-error-container', '#ffdad6');
+    root.style.setProperty('--md-warning', '#f5c36a');
+    root.style.setProperty('--md-warning-container', 'rgba(245, 195, 106, 0.15)');
+
+    if (mode === 'amoled') {
+      root.style.setProperty('--md-surface', '#000000');
+      root.style.setProperty('--md-surface-dim', '#000000');
+      root.style.setProperty('--md-surface-container-lowest', '#000000');
+      root.style.setProperty('--md-surface-container-low', '#090a0a');
+      root.style.setProperty('--md-surface-container', '#101212');
+      root.style.setProperty('--md-surface-container-high', '#181b1b');
+      root.style.setProperty('--md-surface-container-highest', '#222625');
+      root.style.setProperty('--md-on-surface', '#f0f3f2');
+      root.style.setProperty('--md-on-surface-variant', '#a9b3af');
+      root.style.setProperty('--md-outline', '#6f7c78');
+      document.getElementById('meta-theme-color')?.setAttribute('content', '#000000');
+    } else {
+      root.style.setProperty('--md-surface', hsl(h, satNeutral, 7.5));
+      root.style.setProperty('--md-surface-dim', hsl(h, satNeutral, 5.5));
+      root.style.setProperty('--md-surface-container-lowest', hsl(h, satNeutral, 4.5));
+      root.style.setProperty('--md-surface-container-low', hsl(h, satNeutral, 10.5));
+      root.style.setProperty('--md-surface-container', hsl(h, satNeutral, 13));
+      root.style.setProperty('--md-surface-container-high', hsl(h, satNeutral, 16.5));
+      root.style.setProperty('--md-surface-container-highest', hsl(h, satNeutral, 21));
+      root.style.setProperty('--md-on-surface', hsl(h, 12, 91));
+      root.style.setProperty('--md-on-surface-variant', hsl(h, 10, 68));
+      root.style.setProperty('--md-outline', hsl(h, 10, 48));
+      document.getElementById('meta-theme-color')?.setAttribute('content', hsl(h, satNeutral, 8));
+    }
+  }
+}
+
+function applyLanguage() {
+  const isAr = state.prefs.lang === 'ar';
+  document.documentElement.lang = isAr ? 'ar' : 'en';
+  document.documentElement.dir = isAr ? 'rtl' : 'ltr';
+  document.querySelectorAll('[data-i18n]').forEach((node) => {
+    node.textContent = t(node.dataset.i18n);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((node) => {
+    node.placeholder = t(node.dataset.i18nPlaceholder);
+  });
+  const setupLangBtn = document.getElementById('setup-lang-toggle');
+  if (setupLangBtn) setupLangBtn.textContent = isAr ? 'English' : 'العربية';
+}
+
+/* ============================================================================
+   INDEXEDDB PERSISTENCE LAYER
+   ============================================================================ */
+
+function openDB() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains('config')) db.createObjectStore('config', { keyPath: 'key' });
+      if (!db.objectStoreNames.contains('prefs')) db.createObjectStore('prefs', { keyPath: 'key' });
+      if (!db.objectStoreNames.contains('messages')) db.createObjectStore('messages', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbGet(store, key) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbPut(store, value) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(store, 'readwrite');
+    const req = tx.objectStore(store).put(value);
+    req.onsuccess = () => resolve(value);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbDelete(store, key) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(store, 'readwrite');
+    const req = tx.objectStore(store).delete(key);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbGetAll(store) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(store, 'readonly');
+    const req = tx.objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function dbClear(store) {
+  return new Promise((resolve, reject) => {
+    const tx = state.db.transaction(store, 'readwrite');
+    const req = tx.objectStore(store).clear();
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function savePrefs() {
+  if (!state.db) return;
+  await dbPut('prefs', { key: 'user', ...state.prefs });
+}
+
+async function saveConfig(botToken, workerUrl, chatId) {
+  const prevChat = state.config && state.config.chatId;
+  state.config = {
+    botToken: String(botToken || '').trim(),
+    workerUrl: String(workerUrl || '').trim(),
+    chatId: chatId || prevChat || null
+  };
+  await dbPut('config', { key: 'credentials', ...state.config });
+}
+
+function makeWave(seed, len = 28) {
+  const out = [];
+  for (let i = 0; i < len; i++) {
+    const v = Math.abs(Math.sin(seed * 1.7 + i * 0.58) * 0.65 + Math.cos(i * 1.13 + seed) * 0.35);
+    out.push(Math.round(Math.max(18, Math.min(98, v * 100))));
+  }
+  return out;
+}
+
+/* ============================================================================
+   BOOT & FIRST-RUN SETUP
+   ============================================================================ */
+
+async function init() {
+  state.db = await openDB();
+
+  // Load saved prefs
+  const savedPrefs = await dbGet('prefs', 'user');
+  if (savedPrefs) {
+    const { key, ...rest } = savedPrefs;
+    state.prefs = { ...state.prefs, ...rest };
+  }
+
+  // Load saved credentials
+  const savedConfig = await dbGet('config', 'credentials');
+  if (savedConfig && validateBotToken(savedConfig.botToken) && validateWorkerUrl(savedConfig.workerUrl)) {
+    state.config = { botToken: savedConfig.botToken, workerUrl: savedConfig.workerUrl };
+  }
+
+  await ensureDeviceIdentity();
+
+  // Load messages & outbox from IndexedDB, then refresh from the worker diary
+  const cachedMessages = await dbGetAll('messages');
+  state.outbox = (await dbGetAll('outbox')).sort((a, b) => a.timestamp - b.timestamp);
+  state.messages = await loadMessages({ cachedMessages });
+  state.messages.sort((a, b) => a.timestamp - b.timestamp);
+  if (state.prefs.approvalStatus === 'approved') {
+    await dbClear('messages').catch(() => {});
+    for (const m of state.messages) {
+      if (m.status === 'sent' || !m.status) await dbPut('messages', m);
+    }
+  }
+  syncMembers();
+  state.gallery = await loadGallery({ messages: state.messages });
+
+  // Apply theme, dynamic palette, and language
+  applyThemeAndPalette();
+  applyLanguage();
+
+  // Mount static icons & bind listeners
+  mountStaticIcons();
+  bindGlobalEvents();
+  registerServiceWorker();
+  setupPWAInstallHandlers();
+
+  // Decide whether to show Setup Form, Waiting for Approval, or straight to Chats
+  if (!state.config) {
+    showSetupScreen('form');
+  } else if (state.prefs.approvalStatus === 'pending') {
+    showSetupScreen('approval');
+    startApprovalWatch();
+  } else {
+    showAppShell();
+    if (!state.isOfflineEffective() && state.outbox.length > 0) {
+      flushOutbox();
+    }
+    startMessagePolling();
+    if (state.prefs.notifications) {
+      registerPush({ enabled: true, memberId: state.prefs.memberId });
+    }
+  }
+}
+
+// Keep the room fresh while the app is open (push covers the closed case).
+function startMessagePolling() {
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
+      refreshFromWorker();
+    }
+  }, 20000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
+      refreshFromWorker();
+    }
+  });
+}
+
+async function refreshFromWorker() {
+  if (!state.config || state.isFlushing) return;
+  try {
+    const data = await workerFetch('/history?limit=200');
+    const remote = diaryToMessages(data.messages || []);
+    if (!remote.length) return;
+    const next = mergeMessages(state.messages, remote);
+    if (next.length === state.messages.length && next.every((m, i) => m.id === state.messages[i].id)) return;
+    state.messages = next;
+    syncMembers();
+    state.gallery = await loadGallery({ messages: state.messages });
+    renderChats(false);
+    renderDesktopRail();
+    if (state.activeTab === 'memories') renderMemories();
+  } catch {
+    // offline or not approved yet: keep showing what we have
+  }
+}
+
+function mountStaticIcons() {
+  document.querySelectorAll('[data-toggle-visibility]').forEach((btn) => {
+    setIcon(btn, 'eye');
+  });
+  setIcon(document.getElementById('setup-submit-arrow'), 'arrowRight');
+  setIcon(document.getElementById('setup-avatar-badge'), 'camera');
+  setIcon(document.getElementById('crop-close-btn'), 'close');
+  setIcon(document.getElementById('btn-attach'), 'attach');
+  setIcon(document.getElementById('btn-camera'), 'camera');
+  setIcon(document.getElementById('btn-mic-send'), 'mic');
+  setIcon(document.getElementById('record-cancel-btn'), 'trash');
+  setIcon(document.getElementById('record-send-btn'), 'send');
+  setIcon(document.getElementById('scroll-bottom-btn'), 'chevronDown');
+  setIcon(document.getElementById('sheet-close-btn'), 'close');
+  setIcon(document.getElementById('lightbox-close'), 'close');
+  setIcon(document.getElementById('queue-banner-icon'), 'clock');
+  setIcon(document.getElementById('rail-queue-icon'), 'upload');
+  setIcon(document.getElementById('header-install-btn'), 'download');
+  updateNavIcons();
+  updateOfflineIndicators();
+}
+
+function updateNavIcons() {
+  document.querySelectorAll('[data-nav-icon]').forEach((span) => {
+    const id = span.dataset.navIcon;
+    const isActive = state.activeTab === id;
+    if (id === 'chats') setIcon(span, isActive ? 'chatFilled' : 'chat');
+    if (id === 'memories') setIcon(span, isActive ? 'memoriesFilled' : 'memories');
+    if (id === 'settings') setIcon(span, isActive ? 'settingsFilled' : 'settings');
+  });
+}
+
+function showSetupScreen(mode = 'form') {
+  state.setupSelectedMember = state.prefs.memberId || '';
+  document.getElementById('app-shell').classList.add('hidden');
+  document.getElementById('setup-screen').classList.remove('hidden');
+
+  const formView = document.getElementById('setup-form-view');
+  const approvalView = document.getElementById('setup-approval-view');
+
+  if (mode === 'approval') {
+    formView.classList.add('hidden');
+    approvalView.classList.remove('hidden');
+    updateApprovalView();
+    return;
+  }
+  stopApprovalWatch();
+
+  approvalView.classList.add('hidden');
+  formView.classList.remove('hidden');
+
+  // Pre-fill existing fields when editing
+  const nameInput = document.getElementById('setup-name');
+  document.getElementById('setup-token').value = state.config?.botToken || '';
+  document.getElementById('setup-worker').value = state.config?.workerUrl || DEFAULT_WORKER_URL;
+  nameInput.value = state.prefs.profileName || '';
+  state.setupAvatarDataUrl = state.prefs.profileAvatar || null;
+
+  document.getElementById('setup-token-error').textContent = '';
+  document.getElementById('setup-worker-error').textContent = '';
+  document.getElementById('setup-name-error').textContent = '';
+  document.getElementById('setup-token').closest('.m3-input-wrap').classList.remove('invalid');
+  document.getElementById('setup-worker').closest('.m3-input-wrap').classList.remove('invalid');
+  nameInput.closest('.m3-input-wrap').classList.remove('invalid');
+
+  renderSetupMemberChips();
+  updateSetupAvatarPreview();
+}
+
+function updateSetupAvatarPreview() {
+  const nameInput = document.getElementById('setup-name');
+  const initialEl = document.getElementById('setup-avatar-initial');
+  const previewImg = document.getElementById('setup-avatar-preview');
+  const hintEl = document.getElementById('setup-avatar-hint');
+  const skipBtn = document.getElementById('setup-avatar-skip-btn');
+
+  const fallbackMember = getMember(state.setupSelectedMember);
+  const typedName = nameInput ? nameInput.value.trim() : '';
+  const initial = firstInitialOf(typedName || memberName(fallbackMember), 'F');
+  if (initialEl) initialEl.textContent = initial;
+
+  if (state.setupAvatarDataUrl) {
+    previewImg.src = state.setupAvatarDataUrl;
+    previewImg.classList.remove('hidden');
+    initialEl.classList.add('hidden');
+    if (hintEl) hintEl.textContent = t('photoOptionalHint');
+    if (skipBtn) skipBtn.textContent = t('skipPhoto');
+  } else {
+    previewImg.classList.add('hidden');
+    previewImg.removeAttribute('src');
+    initialEl.classList.remove('hidden');
+    if (hintEl) hintEl.textContent = t('usingInitialHint');
+    if (skipBtn) skipBtn.textContent = t('skipPhoto');
+  }
+}
+
+function startApprovalWatch() {
+  stopApprovalWatch();
+  state.approvalTimer = setInterval(() => pollApprovalOnce(false), 4000);
+  pollApprovalOnce(false);
+}
+
+function stopApprovalWatch() {
+  if (state.approvalTimer) {
+    clearInterval(state.approvalTimer);
+    state.approvalTimer = null;
+  }
+}
+
+async function pollApprovalOnce(manual) {
+  try {
+    const res = await checkJoinApproval();
+    if (res.status === 'approved') {
+      stopApprovalWatch();
+      state.prefs.approvalStatus = 'approved';
+      await savePrefs();
+      showSnackbar(t('approvedToast'));
+      showAppShell();
+      startMessagePolling();
+      if (state.prefs.notifications) {
+        registerPush({ enabled: true, memberId: state.prefs.memberId });
+      }
+      await refreshFromWorker();
+      return;
+    }
+    if (res.status === 'declined') {
+      stopApprovalWatch();
+      state.prefs.approvalStatus = 'none';
+      await savePrefs();
+      showSnackbar(t('declinedToast'));
+      showSetupScreen('form');
+      return;
+    }
+    if (manual) showSnackbar(t('stillPendingToast'));
+  } catch {
+    if (manual) showSnackbar(t('joinFailed'));
+  }
+}
+
+function updateApprovalView() {
+  const langBtn = document.getElementById('approval-lang-toggle');
+  if (langBtn) langBtn.textContent = state.prefs.lang === 'ar' ? 'English' : 'العربية';
+
+  const displayName = state.prefs.profileName || memberName(getMember(state.prefs.memberId));
+  document.getElementById('approval-user-name').textContent = displayName;
+
+  const initialEl = document.getElementById('approval-avatar-initial');
+  const imgEl = document.getElementById('approval-avatar-img');
+  if (state.prefs.profileAvatar) {
+    imgEl.src = state.prefs.profileAvatar;
+    imgEl.classList.remove('hidden');
+    initialEl.classList.add('hidden');
+  } else {
+    initialEl.textContent = firstInitialOf(displayName, 'F');
+    initialEl.classList.remove('hidden');
+    imgEl.classList.add('hidden');
+  }
+}
+
+function renderSetupMemberChips() {
+  const host = document.getElementById('setup-member-chips');
+  if (!host) return;
+  host.innerHTML = '';
+  const block = host.closest('.setup-member-pick');
+  if (block) block.classList.toggle('hidden', FAMILY_MEMBERS.length === 0);
+  FAMILY_MEMBERS.forEach((m) => {
+    const chip = el('button', `member-chip ripple ${state.setupSelectedMember === m.id ? 'selected' : ''}`);
+    chip.type = 'button';
+    chip.setAttribute('role', 'radio');
+    chip.setAttribute('aria-checked', String(state.setupSelectedMember === m.id));
+    const dot = el('span', 'member-dot-avatar', state.prefs.lang === 'ar' ? m.initialsAr : m.initials);
+    dot.style.background = m.bg;
+    chip.append(dot, el('span', '', state.prefs.lang === 'ar' ? m.nameAr : m.name));
+    chip.addEventListener('click', () => {
+      haptic(8);
+      state.setupSelectedMember = m.id;
+      const nameInput = document.getElementById('setup-name');
+      if (nameInput && !nameInput.value.trim()) {
+        updateSetupAvatarPreview();
+      }
+      renderSetupMemberChips();
+    });
+    host.appendChild(chip);
+  });
+}
+
+function showAppShell() {
+  document.getElementById('setup-screen').classList.add('hidden');
+  document.getElementById('app-shell').classList.remove('hidden');
+  renderDesktopRail();
+  updateTopBar();
+  renderChats(true);
+  renderMemoriesFilters();
+  renderMemories();
+  renderSettings();
+  updateQueueBanner();
+}
+
+/* ============================================================================
+   EVENT BINDINGS
+   ============================================================================ */
+
+function bindGlobalEvents() {
+  // Password eye toggles (delegated so Settings eye toggles work too)
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-toggle-visibility]');
+    if (!btn) return;
+    haptic(6);
+    const input = document.getElementById(btn.dataset.toggleVisibility);
+    if (!input) return;
+    const isPassword = input.type === 'password';
+    input.type = isPassword ? 'text' : 'password';
+    setIcon(btn, isPassword ? 'eyeOff' : 'eye');
+  });
+
+  // Setup language toggles (form & approval views)
+  const handleSetupLangToggle = async () => {
+    haptic(8);
+    state.prefs.lang = state.prefs.lang === 'en' ? 'ar' : 'en';
+    applyLanguage();
+    renderSetupMemberChips();
+    updateSetupAvatarPreview();
+    updateApprovalView();
+    await savePrefs();
+  };
+  document.getElementById('setup-lang-toggle').addEventListener('click', handleSetupLangToggle);
+  document.getElementById('approval-lang-toggle').addEventListener('click', handleSetupLangToggle);
+
+  // Setup profile name live initial update
+  document.getElementById('setup-name').addEventListener('input', () => {
+    const err = document.getElementById('setup-name-error');
+    if (err.textContent) {
+      err.textContent = '';
+      document.getElementById('setup-name').closest('.m3-input-wrap').classList.remove('invalid');
+    }
+    updateSetupAvatarPreview();
+  });
+
+  // Circular profile picture picker -> open gallery
+  document.getElementById('setup-avatar-picker-btn').addEventListener('click', () => {
+    haptic(8);
+    document.getElementById('avatar-picker').click();
+  });
+
+  document.getElementById('avatar-picker').addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (file) openAvatarCropper(file);
+    e.target.value = '';
+  });
+
+  // Skip button -> clear photo and use default dynamic-color circle with first letter of name
+  document.getElementById('setup-avatar-skip-btn').addEventListener('click', () => {
+    haptic(10);
+    state.setupAvatarDataUrl = null;
+    updateSetupAvatarPreview();
+    const circle = document.getElementById('setup-avatar-picker-btn');
+    circle.classList.remove('pop');
+    void circle.offsetWidth;
+    circle.classList.add('pop');
+    showSnackbar(t('usingInitialHint'));
+  });
+
+  // Circular crop modal bindings
+  bindAvatarCropperEvents();
+
+  // Waiting for approval buttons
+  document.getElementById('approval-check-btn').addEventListener('click', async () => {
+    haptic(10);
+    await pollApprovalOnce(true);
+  });
+
+  document.getElementById('approval-edit-btn').addEventListener('click', () => {
+    haptic(8);
+    showSetupScreen('form');
+  });
+
+  // Setup form submit -> validate token, worker URL, and profile name -> show Waiting for Approval
+  document.getElementById('setup-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const tokenInput = document.getElementById('setup-token');
+    const workerInput = document.getElementById('setup-worker');
+    const nameInput = document.getElementById('setup-name');
+    const tokenErr = document.getElementById('setup-token-error');
+    const workerErr = document.getElementById('setup-worker-error');
+    const nameErr = document.getElementById('setup-name-error');
+    const tokenWrap = tokenInput.closest('.m3-input-wrap');
+    const workerWrap = workerInput.closest('.m3-input-wrap');
+    const nameWrap = nameInput.closest('.m3-input-wrap');
+
+    const okToken = validateBotToken(tokenInput.value);
+    const okWorker = validateWorkerUrl(workerInput.value);
+    const cleanName = nameInput.value.trim();
+    const okName = cleanName.length > 0;
+
+    tokenErr.textContent = okToken ? '' : t('invalidToken');
+    workerErr.textContent = okWorker ? '' : t('invalidWorker');
+    nameErr.textContent = okName ? '' : t('invalidName');
+    tokenWrap.classList.toggle('invalid', !okToken);
+    workerWrap.classList.toggle('invalid', !okWorker);
+    nameWrap.classList.toggle('invalid', !okName);
+
+    if (!okToken || !okWorker || !okName) {
+      haptic([24, 30, 24]);
+      return;
+    }
+
+    haptic([10, 20, 14]);
+    state.prefs.memberId = state.setupSelectedMember || 'me';
+    state.prefs.profileName = cleanName;
+    state.prefs.profileAvatar = state.setupAvatarDataUrl || null;
+    state.prefs.approvalStatus = 'pending';
+
+    await saveConfig(tokenInput.value, workerInput.value);
+    await savePrefs();
+    await ensureDeviceIdentity();
+
+    try {
+      await requestJoinApproval({
+        name: cleanName,
+        avatarDataUrl: state.prefs.profileAvatar,
+        memberId: state.prefs.memberId
+      });
+    } catch (err) {
+      showSnackbar(t('joinFailed'));
+      state.prefs.approvalStatus = 'none';
+      await savePrefs();
+      return;
+    }
+
+    showSetupScreen('approval');
+    startApprovalWatch();
+  });
+
+  // Bottom Navigation tabs
+  document.querySelectorAll('.nav-tab').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      switchTab(tab.dataset.tab);
+    });
+  });
+
+  document.getElementById('rail-queue-btn').addEventListener('click', () => {
+    haptic(10);
+    openQueueSheet();
+  });
+
+  // Queue banner tap
+  document.getElementById('queue-banner').addEventListener('click', () => {
+    haptic(10);
+    openQueueSheet();
+  });
+
+  // Composer input auto-grow & mic/send toggle
+  const chatInput = document.getElementById('chat-input');
+  chatInput.addEventListener('input', () => {
+    chatInput.style.height = 'auto';
+    chatInput.style.height = `${Math.min(chatInput.scrollHeight, 112)}px`;
+    updateMicSendButton();
+  });
+
+  chatInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (chatInput.value.trim()) handleSendText();
+    }
+  });
+
+  document.getElementById('btn-mic-send').addEventListener('click', () => {
+    if (chatInput.value.trim()) {
+      handleSendText();
+    } else {
+      startVoiceRecording();
+    }
+  });
+
+  document.getElementById('record-cancel-btn').addEventListener('click', cancelVoiceRecording);
+  document.getElementById('record-send-btn').addEventListener('click', sendRecordedVoice);
+
+  document.getElementById('btn-attach').addEventListener('click', () => {
+    haptic(8);
+    openAttachSheet();
+  });
+
+  document.getElementById('btn-camera').addEventListener('click', () => {
+    haptic(12);
+    handleCameraAction();
+  });
+
+  // Hidden real file pickers
+  document.getElementById('file-picker').addEventListener('change', (e) => {
+    handlePickedFiles(e.target.files);
+    e.target.value = '';
+  });
+  document.getElementById('camera-picker').addEventListener('change', (e) => {
+    handlePickedFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  // Chat scroll-to-bottom button
+  const chatScroll = document.getElementById('chat-scroll');
+  chatScroll.addEventListener('scroll', () => {
+    const dist = chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight;
+    document.getElementById('scroll-bottom-btn').classList.toggle('hidden', dist < 240);
+  });
+  document.getElementById('scroll-bottom-btn').addEventListener('click', () => {
+    haptic(6);
+    scrollToBottom(true);
+  });
+
+  // Bottom sheet close
+  document.getElementById('sheet-backdrop').addEventListener('click', closeSheet);
+  document.getElementById('sheet-close-btn').addEventListener('click', closeSheet);
+
+  // Lightbox close & keyboard shortcuts
+  document.getElementById('lightbox-close').addEventListener('click', closeLightbox);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (!document.getElementById('avatar-crop-modal').classList.contains('hidden')) closeAvatarCropper();
+      else if (!document.getElementById('lightbox').classList.contains('hidden')) closeLightbox();
+      else if (!document.getElementById('sheet-overlay').classList.contains('hidden')) closeSheet();
+    }
+    if (!document.getElementById('lightbox').classList.contains('hidden') && state.lightboxState?.mode === 'gallery') {
+      if (e.key === 'ArrowRight') navigateLightbox(state.prefs.lang === 'ar' ? -1 : 1);
+      if (e.key === 'ArrowLeft') navigateLightbox(state.prefs.lang === 'ar' ? 1 : -1);
+    }
+  });
+
+  // Online / Offline real browser listeners
+  window.addEventListener('online', () => {
+    state.online = true;
+    updateOfflineIndicators();
+    updateQueueBanner();
+    if (!state.prefs.offlineSim && state.outbox.length > 0) {
+      showSnackbar(t('backOnlineSending'));
+      flushOutbox();
+    }
+  });
+  window.addEventListener('offline', () => {
+    state.online = false;
+    updateOfflineIndicators();
+    updateQueueBanner();
+  });
+
+  // System color scheme changes
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+      if (state.prefs.theme === 'system') applyThemeAndPalette();
+    });
+  }
+}
+
+function updateMicSendButton() {
+  const hasText = document.getElementById('chat-input').value.trim().length > 0;
+  const btn = document.getElementById('btn-mic-send');
+  btn.classList.toggle('send-mode', hasText);
+  setIcon(btn, hasText ? 'send' : 'mic');
+  btn.setAttribute('aria-label', hasText ? t('sendBtn') : t('voiceNote'));
+}
+
+/* ============================================================================
+   NAVIGATION & TOP BAR
+   ============================================================================ */
+
+const TAB_ORDER = ['chats', 'memories', 'settings'];
+
+function switchTab(nextTab) {
+  if (nextTab === state.activeTab) return;
+  haptic([6, 12, 6]);
+  const prevIdx = TAB_ORDER.indexOf(state.activeTab);
+  const nextIdx = TAB_ORDER.indexOf(nextTab);
+  const goingForward = nextIdx > prevIdx;
+
+  document.querySelectorAll('.screen').forEach((scr) => {
+    const id = scr.dataset.screen;
+    if (id === nextTab) {
+      scr.classList.remove('slide-from-left');
+      scr.classList.add('active');
+    } else {
+      scr.classList.remove('active');
+      scr.classList.toggle('slide-from-left', goingForward ? id === state.activeTab : id !== state.activeTab);
+    }
+  });
+
+  state.activeTab = nextTab;
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    const active = btn.dataset.tab === nextTab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', String(active));
+  });
+  updateNavIcons();
+  updateTopBar();
+
+  if (nextTab === 'memories') {
+    renderMemories();
+  } else if (nextTab === 'settings') {
+    renderSettings();
+  }
+}
+
+function updateTopBar() {
+  const title = document.getElementById('top-bar-title');
+  const sub = document.getElementById('top-bar-subtitle');
+  const cluster = document.getElementById('header-avatar-cluster');
+
+  if (state.activeTab === 'chats') {
+    title.textContent = t('appName');
+    sub.textContent = t('membersCount', { n: FAMILY_MEMBERS.length });
+    cluster.classList.remove('hidden-cluster');
+    cluster.innerHTML = '';
+    FAMILY_MEMBERS.slice(0, 4).forEach((m) => {
+      const dot = el('span', 'cluster-dot');
+      applyAvatarToCircle(dot, m);
+      cluster.appendChild(dot);
+    });
+  } else if (state.activeTab === 'memories') {
+    title.textContent = t('tabMemories');
+    sub.textContent = t('memoriesSubtitle', { n: state.gallery.length });
+    cluster.classList.add('hidden-cluster');
+  } else {
+    title.textContent = t('tabSettings');
+    sub.textContent = t('settingsSubtitle');
+    cluster.classList.add('hidden-cluster');
+  }
+}
+
+function renderDesktopRail() {
+  const list = document.getElementById('rail-members-list');
+  const sum = document.getElementById('rail-member-summary');
+  if (!list) return;
+  sum.textContent = t('membersCount', { n: FAMILY_MEMBERS.length });
+  list.innerHTML = '';
+  FAMILY_MEMBERS.forEach((m) => {
+    const li = document.createElement('li');
+    const isMe = state.prefs.memberId === m.id;
+    const btn = el('button', `rail-member-btn ripple ${isMe ? 'is-me' : ''}`);
+    btn.type = 'button';
+    const dot = el('span', 'member-dot-avatar');
+    applyAvatarToCircle(dot, m);
+    const info = el('span', 'rail-member-info');
+    info.append(
+      el('strong', '', memberName(m)),
+      el('small', '', isMe ? t('youSuffix') : memberRole(m))
+    );
+    btn.append(dot, info);
+    btn.addEventListener('click', async () => {
+      haptic(8);
+      state.prefs.memberId = m.id;
+      await savePrefs();
+      renderDesktopRail();
+      renderChats(false);
+      renderMemories();
+      renderSettings();
+    });
+    li.appendChild(btn);
+    list.appendChild(li);
+  });
+}
+
+function toggleOfflineSim() {
+  haptic(12);
+  state.prefs.offlineSim = !state.prefs.offlineSim;
+  savePrefs();
+  updateOfflineIndicators();
+  updateQueueBanner();
+  renderSettings();
+
+  if (!state.isOfflineEffective() && state.outbox.length > 0) {
+    showSnackbar(t('backOnlineSending'));
+    flushOutbox();
+  } else {
+    showSnackbar(state.prefs.offlineSim ? t('connectionOffline') : t('connectionOnline'));
+  }
+}
+
+function updateOfflineIndicators() {
+  const isOff = state.isOfflineEffective();
+  const hBtn = document.getElementById('header-offline-toggle');
+  if (hBtn) {
+    setIcon(hBtn, isOff ? 'wifiOff' : 'wifi');
+    hBtn.classList.toggle('is-active', isOff);
+  }
+  const rIcon = document.getElementById('rail-offline-icon');
+  const rSub = document.getElementById('rail-offline-sub');
+  const rTitle = document.getElementById('rail-offline-title');
+  if (rIcon) {
+    setIcon(rIcon, isOff ? 'wifiOff' : 'wifi');
+    rIcon.classList.toggle('is-warning', isOff);
+  }
+  if (rTitle) rTitle.textContent = isOff ? t('simulateOffline') : t('tabChats');
+  if (rSub) rSub.textContent = isOff ? t('connectionOffline') : t('connectionOnline');
+}
+
+/* ============================================================================
+   SCREEN 1: CHATS
+   ============================================================================ */
+
+function renderChats(autoScroll = false) {
+  const container = document.getElementById('chat-messages');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const sorted = [...state.messages].sort((a, b) => a.timestamp - b.timestamp);
+  let lastDayKey = null;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const msg = sorted[i];
+    const dayKey = formatDayKey(msg.timestamp);
+    if (dayKey !== lastDayKey) {
+      const sep = el('div', 'date-separator');
+      sep.appendChild(el('span', 'date-separator-pill', formatDayLabel(msg.timestamp)));
+      container.appendChild(sep);
+      lastDayKey = dayKey;
+    }
+
+    const prev = i > 0 && formatDayKey(sorted[i - 1].timestamp) === dayKey ? sorted[i - 1] : null;
+    const next = i < sorted.length - 1 && formatDayKey(sorted[i + 1].timestamp) === dayKey ? sorted[i + 1] : null;
+    const samePrev = prev && prev.senderId === msg.senderId;
+    const sameNext = next && next.senderId === msg.senderId;
+
+    let clusterClass = 'cluster-single';
+    if (!samePrev && sameNext) clusterClass = 'cluster-start';
+    else if (samePrev && sameNext) clusterClass = 'cluster-mid';
+    else if (samePrev && !sameNext) clusterClass = 'cluster-end';
+
+    const isMe = msg.senderId === state.prefs.memberId;
+    const sender = getMember(msg.senderId);
+    const row = el('div', `msg-row ${isMe ? 'is-me' : 'is-other'} ${clusterClass}`);
+    row.dataset.msgId = msg.id;
+
+    if (!isMe) {
+      const avatarCol = el('div', 'msg-avatar-col');
+      if (!sameNext) {
+        const av = el('div', 'msg-avatar', memberInitials(sender));
+        av.style.background = sender.bg;
+        avatarCol.appendChild(av);
+      }
+      row.appendChild(avatarCol);
+    }
+
+    const isMediaType = msg.type === 'photos' || msg.type === 'video';
+    const bubble = el('div', `msg-bubble ${isMediaType ? 'msg-media-bubble' : ''}`);
+
+    if (!isMe && !samePrev) {
+      const senderEl = el('span', 'msg-sender', memberName(sender));
+      senderEl.style.color = sender.color;
+      bubble.appendChild(senderEl);
+    }
+
+    if (msg.type === 'text') {
+      const content = state.prefs.lang === 'ar' && msg.textAr ? msg.textAr : msg.text;
+      bubble.appendChild(el('p', 'msg-text', content));
+    } else if (msg.type === 'photos') {
+      const grid = el('div', `photo-grid count-${Math.min(4, msg.media.length)}`);
+      msg.media.slice(0, 4).forEach((photo, idx) => {
+        const tile = el('button', 'photo-tile ripple');
+        tile.type = 'button';
+        if (photo.objectUrl) {
+          const img = document.createElement('img');
+          img.src = photo.objectUrl;
+          img.alt = photo.label || t('photoLabel');
+          img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;';
+          tile.appendChild(img);
+        } else {
+          tile.appendChild(makeArtLayer(photo.art, photo.seed ?? idx));
+        }
+        const label = state.prefs.lang === 'ar' && photo.labelAr ? photo.labelAr : photo.label;
+        if (label) {
+          tile.appendChild(el('span', 'photo-tile-label', label));
+        }
+        tile.addEventListener('click', () => {
+          haptic(8);
+          openGalleryLightboxFromMessage(msg, idx);
+        });
+        grid.appendChild(tile);
+      });
+      bubble.appendChild(grid);
+      const caption = state.prefs.lang === 'ar' && msg.captionAr ? msg.captionAr : msg.caption;
+      if (caption) bubble.appendChild(el('p', 'msg-media-caption', caption));
+    } else if (msg.type === 'video') {
+      const parts = msg.parts || [{ title: msg.caption, duration: msg.duration || 12, art: msg.art || 'sunsetSea' }];
+      const totalDur = parts.reduce((s, p) => s + p.duration, 0);
+      const thumb = el('button', 'video-thumb ripple');
+      thumb.type = 'button';
+      if (msg.objectUrl) {
+        const v = document.createElement('video');
+        v.src = msg.objectUrl;
+        v.muted = true;
+        v.playsInline = true;
+        v.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;';
+        thumb.appendChild(v);
+      } else {
+        thumb.appendChild(makeArtLayer(parts[0].art, parts[0].seed || 0));
+      }
+      if (parts.length > 1) {
+        const badge = el('span', 'part-badge');
+        badge.innerHTML = `${ICONS.layers} `;
+        badge.appendChild(el('span', '', t('partsBadge', { n: parts.length })));
+        thumb.appendChild(badge);
+      }
+      const playCircle = el('span', 'video-play-circle');
+      setIcon(playCircle, 'play');
+      thumb.appendChild(playCircle);
+
+      const metaBar = el('div', 'video-meta-bar');
+      const vCap = state.prefs.lang === 'ar' && msg.captionAr ? msg.captionAr : msg.caption;
+      metaBar.append(
+        el('span', '', vCap || t('videoLabel')),
+        el('span', 'tabular', formatDuration(totalDur))
+      );
+      thumb.appendChild(metaBar);
+      thumb.addEventListener('click', () => {
+        haptic(10);
+        openVideoLightbox(msg);
+      });
+      bubble.appendChild(thumb);
+    } else if (msg.type === 'voice') {
+      bubble.appendChild(buildVoicePlayer(msg));
+    } else if (msg.type === 'link') {
+      const card = el('button', 'link-card ripple');
+      card.type = 'button';
+      const banner = el('div', 'link-card-banner');
+      banner.style.background = ART_PRESETS[msg.link.art] || ART_PRESETS.coastalBlue;
+      banner.appendChild(el('span', '', msg.link.domain || safeDomain(msg.link.url)));
+      const iconSpan = el('span', '');
+      setIcon(iconSpan, 'link');
+      banner.appendChild(iconSpan);
+
+      const body = el('div', 'link-card-body');
+      const title = state.prefs.lang === 'ar' && msg.link.titleAr ? msg.link.titleAr : msg.link.title;
+      const snippet = state.prefs.lang === 'ar' && msg.link.snippetAr ? msg.link.snippetAr : msg.link.snippet;
+      body.append(
+        el('div', 'link-card-domain', msg.link.domain || safeDomain(msg.link.url)),
+        el('h4', 'link-card-title', title),
+        el('p', 'link-card-snippet', snippet || msg.link.url)
+      );
+      card.append(banner, body);
+      card.addEventListener('click', () => {
+        haptic(8);
+        openLinkPreviewSheet(msg.link);
+      });
+      bubble.appendChild(card);
+    } else if (msg.type === 'file') {
+      const f = msg.file || {};
+      const ext = (f.ext || getFileExt(f.name)).toLowerCase();
+      const card = el('button', 'file-card ripple');
+      card.type = 'button';
+      const badge = el('span', `file-ext-badge ${fileExtClass(ext)}`, ext.slice(0, 4) || 'FILE');
+      const info = el('span', 'file-card-info');
+      info.append(
+        el('strong', '', f.name || t('fileLabel')),
+        el('span', 'file-card-meta tabular', `${ext.toUpperCase() || t('fileLabel')} · ${formatBytes(f.size || 0)}`)
+      );
+      const dl = el('span', 'file-dl-icon');
+      setIcon(dl, 'download');
+      card.append(badge, info, dl);
+      card.addEventListener('click', () => {
+        haptic(8);
+        openFilePreviewSheet(msg);
+      });
+      bubble.appendChild(card);
+    }
+
+    // Bubbles show ONLY the time, NO dates!
+    const footer = el('div', 'msg-footer');
+    footer.appendChild(el('span', 'msg-time', formatTimeOnly(msg.timestamp)));
+    if (isMe) {
+      const status = el('span', 'msg-status');
+      const st = msg.status || 'sent';
+      if (st === 'queued') {
+        status.classList.add('is-queued');
+        setIcon(status, 'clock');
+        status.title = t('waitingToSend');
+      } else if (st === 'sending') {
+        status.classList.add('is-sending');
+        setIcon(status, 'spinner');
+      } else if (st === 'failed') {
+        status.classList.add('is-failed');
+        setIcon(status, 'alert');
+        status.title = t('uploadFailed');
+      } else {
+        setIcon(status, 'checks');
+      }
+      footer.appendChild(status);
+    }
+    bubble.appendChild(footer);
+
+    row.appendChild(bubble);
+    container.appendChild(row);
+  }
+
+  if (autoScroll) scrollToBottom(false);
+}
+
+function scrollToBottom(smooth = true) {
+  const scroller = document.getElementById('chat-scroll');
+  if (!scroller) return;
+  requestAnimationFrame(() => {
+    scroller.scrollTo({ top: scroller.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  });
+}
+
+/* Voice Player (shared by Chats & Memories in-place playback!) */
+function buildVoicePlayer(item) {
+  const wrap = el('div', 'voice-player');
+  const isThis = state.activeVoice.id === item.id;
+  const isPlaying = isThis && state.activeVoice.playing;
+  const progress = isThis ? state.activeVoice.progress : 0;
+
+  const btn = el('button', 'voice-play-btn ripple');
+  btn.type = 'button';
+  btn.setAttribute('aria-label', isPlaying ? t('pause') : t('play'));
+  setIcon(btn, isPlaying ? 'pause' : 'play');
+
+  const track = el('div', 'voice-track');
+  const bars = el('div', 'voice-bars');
+  const waveform = item.waveform || makeWave(3);
+  const barEls = [];
+  waveform.forEach((h, i) => {
+    const b = el('span', 'voice-bar');
+    b.style.height = `${Math.max(20, h)}%`;
+    if (i / waveform.length <= progress) b.classList.add('played');
+    bars.appendChild(b);
+    barEls.push(b);
+  });
+
+  const infoRow = el('div', 'voice-info-row');
+  const elapsed = el('span', 'tabular', isThis ? formatDuration(progress * item.duration) : formatDuration(item.duration));
+  infoRow.append(el('span', '', t('voiceNote')), elapsed);
+
+  bars.addEventListener('click', (e) => {
+    const rect = bars.getBoundingClientRect();
+    const isRtl = document.documentElement.dir === 'rtl';
+    let ratio = (e.clientX - rect.left) / rect.width;
+    if (isRtl) ratio = 1 - ratio;
+    ratio = Math.max(0, Math.min(1, ratio));
+    startVoicePlayback(item, ratio);
+  });
+
+  btn.addEventListener('click', () => {
+    haptic(8);
+    if (isPlaying) pauseVoicePlayback();
+    else startVoicePlayback(item, isThis ? state.activeVoice.progress : 0);
+  });
+
+  track.append(bars, infoRow);
+  wrap.append(btn, track);
+  wrap.dataset.voiceId = item.id;
+  return wrap;
+}
+
+function startRealVoicePlayback(item, startProgress = 0) {
+  stopRealVoiceAudio();
+  const audio = new Audio(item.objectUrl);
+  state.voiceAudio = audio;
+  const dur = Math.max(1, item.duration || 1);
+  state.activeVoice = {
+    id: item.id,
+    playing: true,
+    progress: startProgress,
+    startedAt: performance.now(),
+    duration: dur,
+    rafId: null
+  };
+  audio.currentTime = startProgress * dur;
+  audio.addEventListener('timeupdate', () => {
+    if (!state.activeVoice || state.activeVoice.id !== item.id) return;
+    const total = audio.duration && isFinite(audio.duration) ? audio.duration : dur;
+    state.activeVoice.duration = total;
+    state.activeVoice.progress = total ? audio.currentTime / total : 0;
+    syncVoiceUI();
+  });
+  audio.addEventListener('ended', () => {
+    state.activeVoice.playing = false;
+    state.activeVoice.progress = 0;
+    syncVoiceUI();
+  });
+  audio.play().catch(() => {
+    state.activeVoice.playing = false;
+    syncVoiceUI();
+  });
+  syncVoiceUI();
+}
+
+function stopRealVoiceAudio() {
+  if (state.voiceAudio) {
+    try {
+      state.voiceAudio.pause();
+    } catch {
+      // ignore
+    }
+    state.voiceAudio = null;
+  }
+}
+
+function startVoicePlayback(item, startProgress = 0) {
+  stopVoicePlaybackLoop();
+  if (item.objectUrl) {
+    startRealVoicePlayback(item, startProgress);
+    return;
+  }
+  playVoiceChime(440);
+  const dur = Math.max(2, item.duration || 12);
+  state.activeVoice = {
+    id: item.id,
+    playing: true,
+    progress: startProgress >= 0.99 ? 0 : startProgress,
+    startedAt: performance.now() - (startProgress >= 0.99 ? 0 : startProgress) * dur * 1000,
+    duration: dur,
+    rafId: null
+  };
+
+  syncVoiceUI();
+  const tick = (now) => {
+    if (!state.activeVoice.playing || state.activeVoice.id !== item.id) return;
+    const elapsed = (now - state.activeVoice.startedAt) / 1000;
+    const pct = Math.min(1, elapsed / state.activeVoice.duration);
+    state.activeVoice.progress = pct;
+    syncVoiceUI();
+    if (pct >= 1) {
+      state.activeVoice.playing = false;
+      state.activeVoice.progress = 0;
+      syncVoiceUI();
+      return;
+    }
+    state.activeVoice.rafId = requestAnimationFrame(tick);
+  };
+  state.activeVoice.rafId = requestAnimationFrame(tick);
+}
+
+function pauseVoicePlayback() {
+  state.activeVoice.playing = false;
+  stopVoicePlaybackLoop();
+  syncVoiceUI();
+}
+
+function stopVoicePlaybackLoop() {
+  if (state.activeVoice.rafId) {
+    cancelAnimationFrame(state.activeVoice.rafId);
+    state.activeVoice.rafId = null;
+  }
+}
+
+function syncVoiceUI() {
+  document.querySelectorAll('.voice-player').forEach((wrap) => {
+    const id = wrap.dataset.voiceId;
+    const isThis = state.activeVoice.id === id;
+    const isPlaying = isThis && state.activeVoice.playing;
+    const btn = wrap.querySelector('.voice-play-btn');
+    if (btn) setIcon(btn, isPlaying ? 'pause' : 'play');
+    const bars = wrap.querySelectorAll('.voice-bar');
+    bars.forEach((b, i) => {
+      b.classList.toggle('played', isThis && (i / bars.length) <= state.activeVoice.progress);
+    });
+    const timer = wrap.querySelector('.voice-info-row .tabular');
+    if (timer && isThis) {
+      timer.textContent = formatDuration(state.activeVoice.progress * state.activeVoice.duration);
+    }
+  });
+}
+
+/* ============================================================================
+   SENDING, RECORDING, ATTACHMENTS & OFFLINE OUTBOX QUEUE
+   ============================================================================ */
+
+async function enqueueAndSend(msg, options = {}) {
+  const isOffline = state.isOfflineEffective();
+  const outgoing = {
+    ...msg,
+    id: msg.id || `msg_${Date.now()}_${Math.floor(Math.random() * 9999)}`,
+    senderId: state.prefs.memberId,
+    timestamp: Date.now(),
+    status: isOffline ? 'queued' : 'sending',
+    simulateFail: Boolean(options.simulateFail || state.simulateNextFail)
+  };
+  state.simulateNextFail = false;
+
+  // Persist message locally in IndexedDB
+  state.messages.push(outgoing);
+  await dbPut('messages', outgoing);
+  state.gallery = await loadGallery({ messages: state.messages });
+
+  // Always queue in IndexedDB outbox until backend confirms delivery
+  const outboxEntry = {
+    id: outgoing.id,
+    type: outgoing.type,
+    label: summarizeOutgoing(outgoing),
+    timestamp: outgoing.timestamp,
+    progress: 0,
+    status: isOffline ? 'queued' : 'sending',
+    error: null,
+    simulateFail: outgoing.simulateFail
+  };
+  state.outbox.push(outboxEntry);
+  await dbPut('outbox', outboxEntry);
+
+  renderChats(true);
+  updateQueueBanner();
+  updateTopBar();
+  if (state.activeTab === 'memories') renderMemories();
+
+  if (!isOffline) {
+    processOutboxItem(outboxEntry);
+  }
+}
+
+function summarizeOutgoing(msg) {
+  if (msg.type === 'text') return msg.text;
+  if (msg.type === 'photos') return msg.caption || `${t('photoLabel')} (${msg.media.length})`;
+  if (msg.type === 'video') return msg.caption || t('videoLabel');
+  if (msg.type === 'voice') return `${t('voiceNote')} (${formatDuration(msg.duration)})`;
+  if (msg.type === 'link') return msg.link.title || msg.link.domain;
+  if (msg.type === 'file') return msg.file?.name || t('fileLabel');
+  return t('textLabel');
+}
+
+async function processOutboxItem(entry) {
+  if (state.isOfflineEffective()) {
+    entry.status = 'queued';
+    entry.progress = 0;
+    await dbPut('outbox', entry);
+    syncMessageStatus(entry.id, 'queued');
+    updateQueueBanner();
+    refreshQueueSheetIfOpen();
+    return;
+  }
+
+  const msg = state.messages.find((m) => m.id === entry.id);
+  if (!msg) return;
+
+  entry.status = 'sending';
+  entry.error = null;
+  entry.progress = 8;
+  await dbPut('outbox', entry);
+  syncMessageStatus(entry.id, 'sending');
+  updateQueueBanner();
+  refreshQueueSheetIfOpen();
+
+  try {
+    if (msg.type === 'text' || msg.type === 'link') {
+      entry.progress = 42;
+      refreshQueueSheetIfOpen();
+      const sent = await sendMessage({
+        id: msg.id,
+        senderId: msg.senderId,
+        text: msg.type === 'link' ? (msg.link?.url || '') : msg.text,
+        timestamp: msg.timestamp,
+        simulateFail: entry.simulateFail,
+        ...state.config
+      });
+      if (sent && sent.remoteId) {
+        msg.remoteId = sent.remoteId;
+      }
+      entry.progress = 100;
+    } else {
+      await sendMedia(
+        {
+          id: msg.id,
+          type: msg.type,
+          message: msg,
+          simulateFail: entry.simulateFail,
+          ...state.config
+        },
+        (pct) => {
+          entry.progress = pct;
+          refreshQueueSheetIfOpen();
+        }
+      );
+    }
+
+    // Success — mark message sent and remove from IndexedDB outbox
+    msg.status = 'sent';
+    delete msg.simulateFail;
+    await dbPut('messages', msg);
+    state.outbox = state.outbox.filter((o) => o.id !== entry.id);
+    await dbDelete('outbox', entry.id);
+    syncMessageStatus(entry.id, 'sent');
+    updateQueueBanner();
+    refreshQueueSheetIfOpen();
+  } catch (err) {
+    entry.status = 'failed';
+    entry.error = err.message || t('uploadFailed');
+    await dbPut('outbox', entry);
+    syncMessageStatus(entry.id, 'failed');
+    haptic([24, 30, 24]);
+    updateQueueBanner();
+    refreshQueueSheetIfOpen();
+  }
+}
+
+function syncMessageStatus(msgId, status) {
+  const msg = state.messages.find((m) => m.id === msgId);
+  if (msg) msg.status = status;
+  const row = document.querySelector(`.msg-row[data-msg-id="${msgId}"] .msg-status`);
+  if (!row) return;
+  row.className = 'msg-status';
+  if (status === 'queued') {
+    row.classList.add('is-queued');
+    setIcon(row, 'clock');
+  } else if (status === 'sending') {
+    row.classList.add('is-sending');
+    setIcon(row, 'spinner');
+  } else if (status === 'failed') {
+    row.classList.add('is-failed');
+    setIcon(row, 'alert');
+  } else {
+    setIcon(row, 'checks');
+  }
+}
+
+async function flushOutbox() {
+  if (state.isFlushing || state.isOfflineEffective()) return;
+  state.isFlushing = true;
+  const pending = [...state.outbox].filter((o) => o.status === 'queued' || o.status === 'sending');
+  for (const item of pending) {
+    if (state.isOfflineEffective()) break;
+    await processOutboxItem(item);
+  }
+  state.isFlushing = false;
+  if (state.outbox.length === 0 && pending.length > 0) {
+    showSnackbar(t('sentSuccess'));
+  }
+}
+
+async function retryOutboxItem(id) {
+  const entry = state.outbox.find((o) => o.id === id);
+  if (!entry) return;
+  haptic(10);
+  entry.simulateFail = false; // clear simulated failure flag on user retry
+  await processOutboxItem(entry);
+}
+
+async function cancelOutboxItem(id) {
+  haptic([14, 24, 14]);
+  state.outbox = state.outbox.filter((o) => o.id !== id);
+  state.messages = state.messages.filter((m) => m.id !== id);
+  await dbDelete('outbox', id);
+  await dbDelete('messages', id);
+  state.gallery = await loadGallery({ messages: state.messages });
+  renderChats(false);
+  updateQueueBanner();
+  updateTopBar();
+  refreshQueueSheetIfOpen();
+  if (state.activeTab === 'memories') renderMemories();
+}
+
+function updateQueueBanner() {
+  const banner = document.getElementById('queue-banner');
+  const text = document.getElementById('queue-banner-text');
+  const icon = document.getElementById('queue-banner-icon');
+  const badge = document.getElementById('nav-queue-badge');
+  const railSub = document.getElementById('rail-queue-sub');
+  const railIcon = document.getElementById('rail-queue-icon');
+
+  const count = state.outbox.length;
+  const isOff = state.isOfflineEffective();
+  const isSending = state.outbox.some((o) => o.status === 'sending');
+
+  if (count > 0) {
+    badge.textContent = String(count);
+    badge.classList.remove('hidden');
+    if (railSub) railSub.textContent = t('queuedBanner', { n: count });
+    if (railIcon) railIcon.classList.add('is-warning');
+  } else {
+    badge.classList.add('hidden');
+    if (railSub) railSub.textContent = t('outboxEmpty');
+    if (railIcon) railIcon.classList.remove('is-warning');
+  }
+
+  if (count === 0 && !isOff) {
+    banner.classList.add('hidden');
+    return;
+  }
+
+  banner.classList.remove('hidden');
+  if (isOff && count > 0) {
+    setIcon(icon, 'wifiOff');
+    text.textContent = t('offlineBanner', { n: count });
+  } else if (isOff) {
+    setIcon(icon, 'wifiOff');
+    text.textContent = t('offlineNoQueue');
+  } else if (isSending) {
+    setIcon(icon, 'spinner');
+    text.textContent = t('sendingBanner', { n: count });
+  } else {
+    setIcon(icon, 'clock');
+    text.textContent = t('queuedBanner', { n: count });
+  }
+}
+
+async function handleSendText() {
+  const input = document.getElementById('chat-input');
+  const text = input.value.trim();
+  if (!text) return;
+  haptic(12);
+  input.value = '';
+  input.style.height = 'auto';
+  updateMicSendButton();
+  await enqueueAndSend({ type: 'text', text });
+}
+
+function handleCameraAction() {
+  document.getElementById('camera-picker').click();
+}
+
+function getFileExt(name = '') {
+  const idx = name.lastIndexOf('.');
+  return idx >= 0 ? name.slice(idx + 1).toLowerCase() : 'file';
+}
+
+function fileExtClass(ext = '') {
+  const e = ext.toLowerCase();
+  if (e === 'pdf') return 'ext-pdf';
+  if (['xls', 'xlsx', 'csv'].includes(e)) return 'ext-xls';
+  if (['doc', 'docx', 'txt', 'rtf', 'md'].includes(e)) return 'ext-doc';
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(e)) return 'ext-zip';
+  return 'ext-other';
+}
+
+function vf_caption(vf) {
+  return (vf && vf.name ? vf.name.replace(/\.[^.]+$/, '') : '') || '';
+}
+
+function handlePickedFiles(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const files = Array.from(fileList);
+  const photoFiles = files.filter((f) => f.type.startsWith('image/'));
+  const videoFiles = files.filter((f) => f.type.startsWith('video/'));
+  const voiceFiles = files.filter((f) => f.type.startsWith('audio/'));
+  const otherFiles = files.filter(
+    (f) => !f.type.startsWith('image/') && !f.type.startsWith('video/') && !f.type.startsWith('audio/')
+  );
+
+  if (videoFiles.length > 0) {
+    const parts = videoFiles.slice(0, 10).map((vf) => ({
+      blob: vf,
+      fileName: vf.name,
+      objectUrl: URL.createObjectURL(vf),
+      duration: 0
+    }));
+    enqueueAndSend({
+      type: 'video',
+      caption: videoFiles.length === 1 ? vf_caption(videoFiles[0]) : `${videoFiles.length} videos`,
+      objectUrl: parts[0].objectUrl,
+      parts
+    });
+  }
+
+  if (photoFiles.length > 0) {
+    const media = photoFiles.slice(0, 10).map((f, idx) => ({
+      blob: f,
+      fileName: f.name,
+      objectUrl: URL.createObjectURL(f),
+      label: f.name.replace(/\.[^.]+$/, ''),
+      art: 'oliveGarden',
+      seed: idx
+    }));
+    enqueueAndSend({
+      type: 'photos',
+      caption: media.length > 1 ? `${media.length} photos` : '',
+      media
+    });
+  }
+
+  voiceFiles.forEach((af) => {
+    enqueueAndSend({
+      type: 'voice',
+      blob: af,
+      duration: 0,
+      waveform: makeWave(af.size % 100, 28),
+      transcript: af.name
+    });
+  });
+
+  // Any file that isn't a video, photo, or voice message goes under Files!
+  otherFiles.forEach((df) => {
+    enqueueAndSend({
+      type: 'file',
+      file: {
+        name: df.name,
+        ext: getFileExt(df.name),
+        size: df.size || 0,
+        mime: df.type || 'application/octet-stream',
+        blob: df,
+        objectUrl: URL.createObjectURL(df)
+      }
+    });
+  });
+}
+
+/* Voice Note Recorder */
+async function startVoiceRecording() {
+  if (state.isRecording) return;
+  haptic([12, 16]);
+  state.isRecording = true;
+  state.recordSeconds = 0;
+  state.recordWave = [];
+  state.voiceChunks = [];
+  state.voiceRecorder = null;
+
+  // Real microphone capture when the browser allows it
+  try {
+    if (navigator.mediaDevices && typeof MediaRecorder !== 'undefined') {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const rec = new MediaRecorder(stream);
+      rec.ondataavailable = (e) => {
+        if (e.data && e.data.size) state.voiceChunks.push(e.data);
+      };
+      rec.start();
+      state.voiceRecorder = { rec, stream };
+    }
+  } catch {
+    state.voiceRecorder = null;
+  }
+
+  document.getElementById('chat-composer').classList.add('hidden');
+  document.getElementById('recording-bar').classList.remove('hidden');
+
+  const waveHost = document.getElementById('rec-live-wave');
+  waveHost.innerHTML = '';
+  for (let i = 0; i < 18; i++) {
+    const bar = el('span', 'rec-wave-bar');
+    bar.style.height = `${30 + Math.random() * 65}%`;
+    bar.style.animationDelay = `${i * 55}ms`;
+    waveHost.appendChild(bar);
+  }
+  document.getElementById('rec-timer').textContent = '0:00';
+
+  state.recordTimer = setInterval(() => {
+    state.recordSeconds += 1;
+    state.recordWave.push(Math.round(28 + Math.random() * 70));
+    document.getElementById('rec-timer').textContent = formatDuration(state.recordSeconds);
+  }, 1000);
+}
+
+function stopVoiceCapture() {
+  const rec = state.voiceRecorder;
+  state.voiceRecorder = null;
+  if (!rec) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      rec.rec.onstop = () => {
+        rec.stream.getTracks().forEach((track) => track.stop());
+        const blob = state.voiceChunks.length
+          ? new Blob(state.voiceChunks, { type: state.voiceChunks[0].type || 'audio/webm' })
+          : null;
+        state.voiceChunks = [];
+        resolve(blob);
+      };
+      rec.rec.stop();
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function cancelVoiceRecording() {
+  haptic([16, 20]);
+  clearInterval(state.recordTimer);
+  stopVoiceCapture();
+  state.isRecording = false;
+  document.getElementById('recording-bar').classList.add('hidden');
+  document.getElementById('chat-composer').classList.remove('hidden');
+}
+
+async function sendRecordedVoice() {
+  const dur = Math.max(1, state.recordSeconds || 1);
+  clearInterval(state.recordTimer);
+  state.isRecording = false;
+  document.getElementById('recording-bar').classList.add('hidden');
+  document.getElementById('chat-composer').classList.remove('hidden');
+  haptic(14);
+  const blob = await stopVoiceCapture();
+  if (!blob) {
+    showSnackbar(t('micDenied'));
+    return;
+  }
+  await enqueueAndSend({
+    type: 'voice',
+    blob,
+    duration: dur,
+    waveform: makeWave(Date.now() % 100, 28),
+    transcript: t('voiceNote'),
+    objectUrl: URL.createObjectURL(blob)
+  });
+}
+
+/* ============================================================================
+   BOTTOM SHEETS (Queue with Swipe-to-Cancel, Attach, Link Preview, Confirm)
+   ============================================================================ */
+
+let currentSheetKind = null;
+
+function openSheet(title, buildFn, kind = null) {
+  currentSheetKind = kind;
+  document.getElementById('sheet-title').textContent = title;
+  const body = document.getElementById('sheet-body');
+  body.innerHTML = '';
+  buildFn(body);
+  const overlay = document.getElementById('sheet-overlay');
+  overlay.classList.remove('hidden');
+  overlay.setAttribute('aria-hidden', 'false');
+}
+
+function closeSheet() {
+  currentSheetKind = null;
+  const overlay = document.getElementById('sheet-overlay');
+  overlay.classList.add('hidden');
+  overlay.setAttribute('aria-hidden', 'true');
+}
+
+function refreshQueueSheetIfOpen() {
+  if (currentSheetKind === 'queue') {
+    const body = document.getElementById('sheet-body');
+    if (body) renderQueueSheetBody(body);
+  }
+}
+
+function openQueueSheet() {
+  openSheet(t('outboxTitle'), renderQueueSheetBody, 'queue');
+}
+
+function renderQueueSheetBody(body) {
+  body.innerHTML = '';
+  if (state.outbox.length === 0) {
+    body.appendChild(el('p', 'empty-state', t('outboxEmpty')));
+    return;
+  }
+
+  state.outbox.forEach((entry) => {
+    const wrap = el('div', 'queue-item-wrap');
+    const bg = el('div', 'queue-swipe-bg');
+    const trash = el('span', '');
+    setIcon(trash, 'trash');
+    bg.append(trash, el('span', '', t('cancel')));
+    wrap.appendChild(bg);
+
+    const card = el('div', 'queue-item');
+    const top = el('div', 'queue-item-top');
+    const iconBox = el('span', 'queue-item-icon');
+    setIcon(
+      iconBox,
+      entry.type === 'photos' ? 'image' : entry.type === 'video' ? 'video' : entry.type === 'voice' ? 'mic' : entry.type === 'link' ? 'link' : entry.type === 'file' ? 'file' : 'chat'
+    );
+
+    const meta = el('div', 'queue-item-meta');
+    meta.appendChild(el('strong', '', entry.label));
+    const statusText = el('small', '');
+    if (entry.status === 'failed') {
+      statusText.classList.add('is-failed');
+      statusText.textContent = t('uploadFailed');
+    } else if (entry.status === 'sending') {
+      statusText.textContent = t('uploadingPct', { p: entry.progress });
+    } else {
+      statusText.textContent = t('waitingToSend');
+    }
+    meta.appendChild(statusText);
+    top.append(iconBox, meta);
+    card.appendChild(top);
+
+    // Individual progress bar per queued item
+    const track = el('div', 'queue-progress-track');
+    const fill = el('div', `queue-progress-fill ${entry.status === 'failed' ? 'is-failed' : ''}`);
+    fill.style.width = `${entry.status === 'queued' ? 12 : Math.max(8, entry.progress)}%`;
+    track.appendChild(fill);
+    card.appendChild(track);
+
+    const actions = el('div', 'queue-actions');
+    if (entry.status === 'failed') {
+      const retryBtn = el('button', 'm3-btn m3-btn-filled ripple', t('retry'));
+      retryBtn.type = 'button';
+      retryBtn.style.minHeight = '36px';
+      retryBtn.style.padding = '0 14px';
+      retryBtn.addEventListener('click', () => retryOutboxItem(entry.id));
+      actions.appendChild(retryBtn);
+    }
+    const removeBtn = el('button', 'm3-btn m3-btn-outlined ripple', t('remove'));
+    removeBtn.type = 'button';
+    removeBtn.style.minHeight = '36px';
+    removeBtn.style.padding = '0 14px';
+    removeBtn.addEventListener('click', () => cancelOutboxItem(entry.id));
+    actions.appendChild(removeBtn);
+    card.appendChild(actions);
+
+    // True touch/pointer Swipe-to-Cancel gesture
+    attachSwipeToCancel(card, () => cancelOutboxItem(entry.id));
+
+    wrap.appendChild(card);
+    body.appendChild(wrap);
+  });
+
+  body.appendChild(el('p', 'queue-hint', t('outboxSwipeHint')));
+}
+
+function attachSwipeToCancel(card, onCancel) {
+  let startX = 0;
+  let currentX = 0;
+  let dragging = false;
+
+  card.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    startX = e.clientX;
+    currentX = 0;
+    dragging = true;
+    card.classList.add('dragging');
+    card.setPointerCapture(e.pointerId);
+  });
+
+  card.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const isRtl = document.documentElement.dir === 'rtl';
+    let dx = e.clientX - startX;
+    if (!isRtl && dx > 0) dx = 0;
+    if (isRtl && dx < 0) dx = 0;
+    currentX = dx;
+    card.style.transform = `translate3d(${dx}px, 0, 0)`;
+  });
+
+  const endDrag = () => {
+    if (!dragging) return;
+    dragging = false;
+    card.classList.remove('dragging');
+    if (Math.abs(currentX) > 105) {
+      const dir = document.documentElement.dir === 'rtl' ? 1 : -1;
+      card.style.transform = `translate3d(${dir * 115}%, 0, 0)`;
+      setTimeout(onCancel, 180);
+    } else {
+      card.style.transform = 'translate3d(0, 0, 0)';
+    }
+  };
+
+  card.addEventListener('pointerup', endDrag);
+  card.addEventListener('pointercancel', endDrag);
+}
+
+function openAttachSheet() {
+  openSheet(t('attachTitle'), (body) => {
+    const grid = el('div', 'attach-grid');
+
+    const pick = (accept, multiple) => {
+      const input = document.getElementById('file-picker');
+      input.accept = accept;
+      input.multiple = Boolean(multiple);
+      input.click();
+    };
+
+    const options = [
+      {
+        icon: 'image', title: t('attachPhotos'), sub: t('attachPhotosSub'),
+        action: () => {
+          closeSheet();
+          pick('image/*', true);
+        }
+      },
+      {
+        icon: 'video', title: t('attachVideo'), sub: t('attachVideoSub'),
+        action: () => {
+          closeSheet();
+          pick('video/*', true);
+        }
+      },
+      {
+        icon: 'camera', title: t('attachCamera'), sub: t('attachCameraSub'),
+        action: () => {
+          closeSheet();
+          document.getElementById('camera-picker').click();
+        }
+      },
+      {
+        icon: 'link', title: t('attachLink'), sub: t('attachLinkSub'),
+        action: () => {
+          openLinkComposerSheet();
+        }
+      },
+      {
+        icon: 'file', title: t('attachDevice'), sub: t('attachDeviceSub'),
+        action: () => {
+          closeSheet();
+          pick('*/*', true);
+        }
+      }
+    ];
+
+    options.forEach((opt) => {
+      const tile = el('button', 'attach-tile ripple');
+      tile.type = 'button';
+      const iconSpan = el('span', 'attach-tile-icon');
+      setIcon(iconSpan, opt.icon);
+      tile.append(iconSpan, el('strong', '', opt.title), el('small', '', opt.sub));
+      tile.addEventListener('click', () => {
+        haptic(8);
+        opt.action();
+      });
+      grid.appendChild(tile);
+    });
+
+    body.appendChild(grid);
+  }, 'attach');
+}
+
+function openLinkComposerSheet() {
+  openSheet(t('sendLinkTitle'), (body) => {
+    const urlField = el('div', 'm3-field');
+    urlField.appendChild(el('label', 'm3-field-label', t('linkUrlLabel')));
+    const urlWrap = el('div', 'm3-input-wrap');
+    const urlInput = el('input', 'm3-input mono');
+    urlInput.type = 'url';
+    urlInput.placeholder = 'https://';
+    urlWrap.appendChild(urlInput);
+    urlField.appendChild(urlWrap);
+
+    const titleField = el('div', 'm3-field');
+    titleField.appendChild(el('label', 'm3-field-label', t('linkTitleLabel')));
+    const titleWrap = el('div', 'm3-input-wrap');
+    const titleInput = el('input', 'm3-input');
+    titleInput.style.direction = 'inherit';
+    titleInput.placeholder = t('linkTitlePlaceholder');
+    titleWrap.appendChild(titleInput);
+    titleField.appendChild(titleWrap);
+
+    const sendBtn = el('button', 'm3-btn m3-btn-filled ripple', t('sendBtn'));
+    sendBtn.type = 'button';
+    sendBtn.addEventListener('click', () => {
+      const url = urlInput.value.trim();
+      const title = titleInput.value.trim() || safeDomain(url);
+      closeSheet();
+      enqueueAndSend({
+        type: 'link',
+        link: {
+          url,
+          title,
+          snippet: url,
+          domain: safeDomain(url),
+          art: 'coastalBlue'
+        }
+      });
+    });
+    body.append(urlField, titleField, sendBtn);
+  }, 'link-compose');
+}
+
+function openLinkPreviewSheet(link) {
+  openSheet(t('openPreview'), (body) => {
+    const banner = el('div', 'link-card-banner');
+    banner.style.height = '112px';
+    banner.style.borderRadius = '18px';
+    banner.style.background = ART_PRESETS[link.art] || ART_PRESETS.coastalBlue;
+    banner.appendChild(el('strong', '', link.domain || safeDomain(link.url)));
+    const ic = el('span', '');
+    setIcon(ic, 'link');
+    banner.appendChild(ic);
+
+    const title = state.prefs.lang === 'ar' && link.titleAr ? link.titleAr : link.title;
+    const snippet = state.prefs.lang === 'ar' && link.snippetAr ? link.snippetAr : link.snippet;
+    body.append(
+      banner,
+      el('h3', 'memory-day-title', title),
+      el('p', 'm3-field-hint', snippet || ''),
+      el('p', 'mono m3-field-hint', link.url),
+      el('p', 'm3-field-hint', t('openExternalNote'))
+    );
+
+    const copyBtn = el('button', 'm3-btn m3-btn-filled ripple', t('copyLink'));
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', async () => {
+      haptic(8);
+      try {
+        await navigator.clipboard.writeText(link.url);
+      } catch {
+        // fallback ignored
+      }
+      showSnackbar(t('linkCopied'));
+      closeSheet();
+    });
+    body.appendChild(copyBtn);
+  }, 'link-preview');
+}
+
+function openConfirmSheet(title, bodyText, confirmLabel, onConfirm, isDanger = false) {
+  openSheet(title, (body) => {
+    body.appendChild(el('p', 'setup-subtitle', bodyText));
+    const row = el('div', 'settings-actions-row');
+    row.style.justifyContent = 'flex-end';
+    const cancelBtn = el('button', 'm3-btn m3-btn-outlined ripple', t('cancel'));
+    cancelBtn.type = 'button';
+    cancelBtn.addEventListener('click', closeSheet);
+    const okBtn = el('button', `m3-btn ${isDanger ? 'm3-btn-danger' : 'm3-btn-filled'} ripple`, confirmLabel);
+    okBtn.type = 'button';
+    okBtn.addEventListener('click', () => {
+      closeSheet();
+      onConfirm();
+    });
+    row.append(cancelBtn, okBtn);
+    body.appendChild(row);
+  }, 'confirm');
+}
+
+/* ============================================================================
+   SCREEN 2: MEMORIES (Grouped by Day, Filter Chips, Exact Timestamps, Chained Videos)
+   ============================================================================ */
+
+function renderMemoriesFilters() {
+  const host = document.getElementById('memories-filters');
+  if (!host) return;
+  host.innerHTML = '';
+  const filters = [
+    { id: 'all', label: t('filterAll') },
+    { id: 'photo', label: t('filterPhotos') },
+    { id: 'video', label: t('filterVideos') },
+    { id: 'link', label: t('filterLinks') },
+    { id: 'voice', label: t('filterVoice') },
+    { id: 'file', label: t('filterFiles') },
+    { id: 'text', label: t('filterTexts') }
+  ];
+  filters.forEach((f) => {
+    const chip = el('button', `filter-chip ripple ${state.memoryFilter === f.id ? 'active' : ''}`, f.label);
+    chip.type = 'button';
+    chip.setAttribute('role', 'tab');
+    chip.setAttribute('aria-selected', String(state.memoryFilter === f.id));
+    chip.addEventListener('click', () => {
+      haptic(8);
+      state.memoryFilter = f.id;
+      renderMemoriesFilters();
+      renderMemories();
+    });
+    host.appendChild(chip);
+  });
+}
+
+function renderMemories() {
+  const container = document.getElementById('memories-content');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const filtered = state.memoryFilter === 'all'
+    ? state.gallery
+    : state.gallery.filter((it) => it.type === state.memoryFilter);
+
+  if (filtered.length === 0) {
+    container.appendChild(el('p', 'empty-state', t('emptyMemories')));
+    return;
+  }
+
+  // Group by date section
+  const groups = new Map();
+  filtered.forEach((item) => {
+    const k = formatDayKey(item.timestamp);
+    if (!groups.has(k)) groups.set(k, { ts: item.timestamp, items: [] });
+    groups.get(k).items.push(item);
+  });
+
+  for (const group of groups.values()) {
+    const section = el('section', 'memory-day-section');
+    const header = el('div', 'memory-day-header');
+    header.append(
+      el('h3', 'memory-day-title', formatDayLabel(group.ts)),
+      el('span', 'memory-day-count tabular', t('itemsCount', { n: group.items.length }))
+    );
+    section.appendChild(header);
+
+    const mediaItems = group.items.filter((i) => i.type === 'photo' || i.type === 'video');
+    const fileItems = group.items.filter((i) => i.type === 'file');
+    const linkItems = group.items.filter((i) => i.type === 'link');
+    const voiceItems = group.items.filter((i) => i.type === 'voice');
+    const textItems = group.items.filter((i) => i.type === 'text');
+
+    if (mediaItems.length > 0) {
+      const grid = el('div', 'memory-media-grid');
+      mediaItems.forEach((item) => {
+        const card = el('button', 'memory-thumb-card ripple');
+        card.type = 'button';
+        if (item.type === 'photo') {
+          if (item.objectUrl) {
+            const img = document.createElement('img');
+            img.src = item.objectUrl;
+            img.alt = item.caption || t('photoLabel');
+            img.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;';
+            card.appendChild(img);
+          } else {
+            card.appendChild(makeArtLayer(item.art, item.siblingIndex || 0));
+          }
+          card.addEventListener('click', () => {
+            haptic(8);
+            openMemoryPhotoLightbox(item);
+          });
+        } else {
+          const firstPart = item.parts[0];
+          card.appendChild(makeArtLayer(firstPart.art, firstPart.seed || 0));
+          if (item.parts.length > 1) {
+            const badge = el('span', 'part-badge');
+            badge.innerHTML = `${ICONS.layers} `;
+            badge.appendChild(el('span', '', t('partsBadge', { n: item.parts.length })));
+            card.appendChild(badge);
+          }
+          const dur = el('span', 'memory-duration', formatDuration(item.totalDuration));
+          card.appendChild(dur);
+          const play = el('span', 'memory-video-play');
+          setIcon(play, 'play');
+          card.appendChild(play);
+          card.addEventListener('click', () => {
+            haptic(10);
+            openVideoLightbox(item);
+          });
+        }
+
+        const scrim = el('div', 'memory-thumb-scrim');
+        const cap = state.prefs.lang === 'ar' && item.captionAr ? item.captionAr : item.caption;
+        scrim.append(
+          el('span', 'memory-thumb-caption', cap || (item.type === 'video' ? t('videoLabel') : t('photoLabel'))),
+          el('span', 'memory-exact-ts', formatExactDateTime(item.timestamp))
+        );
+        card.appendChild(scrim);
+        grid.appendChild(card);
+      });
+      section.appendChild(grid);
+    }
+
+    if (linkItems.length > 0) {
+      const list = el('div', 'memory-list-stack links-grid');
+      linkItems.forEach((item) => {
+        const card = el('button', 'memory-link-card ripple');
+        card.type = 'button';
+        const swatch = el('div', 'memory-link-swatch');
+        swatch.style.background = ART_PRESETS[item.link.art] || ART_PRESETS.coastalBlue;
+        setIcon(swatch, 'link');
+
+        const info = el('div', 'memory-link-info');
+        const title = state.prefs.lang === 'ar' && item.link.titleAr ? item.link.titleAr : item.link.title;
+        info.append(
+          el('strong', '', title),
+          el('span', 'memory-link-meta', item.link.domain || safeDomain(item.link.url)),
+          el('span', 'item-timestamp', `${memberName(getMember(item.senderId))} · ${formatExactDateTime(item.timestamp)}`)
+        );
+        card.append(swatch, info);
+        card.addEventListener('click', () => {
+          haptic(8);
+          openLinkPreviewSheet(item.link);
+        });
+        list.appendChild(card);
+      });
+      section.appendChild(list);
+    }
+
+    if (voiceItems.length > 0) {
+      const list = el('div', 'memory-list-stack');
+      voiceItems.forEach((item) => {
+        const card = el('div', 'memory-voice-card');
+        const sender = getMember(item.senderId);
+        const top = el('div', 'memory-voice-top');
+        const sName = el('strong', '', memberName(sender));
+        sName.style.color = sender.color;
+        top.append(sName, el('span', 'tabular', formatExactDateTime(item.timestamp)));
+        card.append(top, buildVoicePlayer(item));
+        list.appendChild(card);
+      });
+      section.appendChild(list);
+    }
+
+    if (fileItems.length > 0) {
+      const list = el('div', 'memory-list-stack links-grid');
+      fileItems.forEach((item) => {
+        const f = item.file || {};
+        const ext = (f.ext || getFileExt(f.name)).toLowerCase();
+        const card = el('button', 'memory-file-card ripple');
+        card.type = 'button';
+        const badge = el('span', `file-ext-badge ${fileExtClass(ext)}`, ext.slice(0, 4) || 'FILE');
+        const info = el('div', 'file-card-info');
+        info.append(
+          el('strong', '', f.name || t('fileLabel')),
+          el('span', 'file-card-meta tabular', `${ext.toUpperCase() || t('fileLabel')} · ${formatBytes(f.size || 0)}`),
+          el('span', 'item-timestamp', `${memberName(getMember(item.senderId))} · ${formatExactDateTime(item.timestamp)}`)
+        );
+        const dl = el('span', 'file-dl-icon');
+        setIcon(dl, 'download');
+        card.append(badge, info, dl);
+        card.addEventListener('click', () => {
+          haptic(8);
+          openFilePreviewSheet(item);
+        });
+        list.appendChild(card);
+      });
+      section.appendChild(list);
+    }
+
+    if (textItems.length > 0) {
+      const list = el('div', 'memory-list-stack');
+      textItems.forEach((item) => {
+        const card = el('div', 'memory-text-card');
+        const sender = getMember(item.senderId);
+        const top = el('div', 'memory-text-top');
+        const sName = el('strong', '', memberName(sender));
+        sName.style.color = sender.color;
+        top.append(sName, el('span', 'tabular', formatExactDateTime(item.timestamp)));
+        const txt = state.prefs.lang === 'ar' && item.textAr ? item.textAr : item.text;
+        card.append(top, el('p', 'memory-text-body', txt));
+        list.appendChild(card);
+      });
+      section.appendChild(list);
+    }
+
+    container.appendChild(section);
+  }
+}
+
+function openFilePreviewSheet(item) {
+  const f = item.file || {};
+  const ext = (f.ext || getFileExt(f.name)).toLowerCase();
+  const sender = getMember(item.senderId);
+  openSheet(t('filePreviewTitle'), (body) => {
+    const headerRow = el('div', 'memory-file-card');
+    headerRow.style.cursor = 'default';
+    const badge = el('span', `file-ext-badge ${fileExtClass(ext)}`, ext.slice(0, 4) || 'FILE');
+    const info = el('div', 'file-card-info');
+    info.append(
+      el('strong', '', f.name || t('fileLabel')),
+      el('span', 'file-card-meta tabular', `${ext.toUpperCase() || t('fileLabel')} · ${formatBytes(f.size || 0)}`),
+      el('span', 'item-timestamp', `${memberName(sender)} · ${formatExactDateTime(item.timestamp)}`)
+    );
+    headerRow.append(badge, info);
+    body.appendChild(headerRow);
+
+    const note = state.prefs.lang === 'ar' && f.noteAr ? f.noteAr : f.note;
+    if (note) body.appendChild(el('p', 'm3-field-hint', note));
+    if (!f.objectUrl) body.appendChild(el('p', 'm3-field-hint', t('fileMockNote')));
+
+    if (f.objectUrl) {
+      const dlBtn = el('a', 'm3-btn m3-btn-filled ripple', t('downloadFile'));
+      dlBtn.href = f.objectUrl;
+      dlBtn.download = f.name || 'file';
+      dlBtn.style.textDecoration = 'none';
+      dlBtn.addEventListener('click', () => {
+        haptic(10);
+        showSnackbar(t('fileReadyToast'));
+      });
+      body.appendChild(dlBtn);
+    } else {
+      const closeBtn = el('button', 'm3-btn m3-btn-tonal ripple', t('cancel'));
+      closeBtn.type = 'button';
+      closeBtn.addEventListener('click', closeSheet);
+      body.appendChild(closeBtn);
+    }
+  }, 'file-preview');
+}
+
+/* ============================================================================
+   FULLSCREEN LIGHTBOX & CONTINUOUS CHAINED MULTI-PART VIDEO PLAYER
+   ============================================================================ */
+
+function openGalleryLightboxFromMessage(msg, startIndex = 0) {
+  const photos = msg.media.map((p, i) => ({
+    id: `${msg.id}_p${i}`,
+    senderId: msg.senderId,
+    timestamp: msg.timestamp,
+    caption: p.label || msg.caption || '',
+    captionAr: p.labelAr || msg.captionAr || '',
+    art: p.art,
+    objectUrl: p.objectUrl || null,
+    seed: p.seed ?? i
+  }));
+  state.lightboxState = { mode: 'gallery', items: photos, index: startIndex };
+  renderLightbox();
+  document.getElementById('lightbox').classList.remove('hidden');
+}
+
+function openMemoryPhotoLightbox(clickedItem) {
+  const allPhotos = state.gallery.filter((i) => i.type === 'photo');
+  const idx = Math.max(0, allPhotos.findIndex((p) => p.id === clickedItem.id));
+  state.lightboxState = { mode: 'gallery', items: allPhotos, index: idx };
+  renderLightbox();
+  document.getElementById('lightbox').classList.remove('hidden');
+}
+
+function navigateLightbox(delta) {
+  if (!state.lightboxState || state.lightboxState.mode !== 'gallery') return;
+  const len = state.lightboxState.items.length;
+  state.lightboxState.index = (state.lightboxState.index + delta + len) % len;
+  haptic(6);
+  renderLightbox();
+}
+
+function openVideoLightbox(item) {
+  stopChainedVideo();
+  const parts = item.parts || [{ title: item.caption || t('videoLabel'), duration: 12, art: 'sunsetSea', seed: 0 }];
+  state.lightboxState = {
+    mode: 'video',
+    item,
+    parts,
+    partIndex: 0,
+    partElapsed: 0,
+    playing: true,
+    rafId: null,
+    lastTick: performance.now()
+  };
+  renderLightbox();
+  document.getElementById('lightbox').classList.remove('hidden');
+  if (!item.objectUrl) startChainedVideoLoop();
+}
+
+function startChainedVideoLoop() {
+  const lb = state.lightboxState;
+  if (!lb || lb.mode !== 'video') return;
+  lb.lastTick = performance.now();
+
+  const step = (now) => {
+    if (!state.lightboxState || state.lightboxState.mode !== 'video' || !state.lightboxState.playing) return;
+    const dt = (now - state.lightboxState.lastTick) / 1000;
+    state.lightboxState.lastTick = now;
+    state.lightboxState.partElapsed += dt;
+
+    const currentPart = state.lightboxState.parts[state.lightboxState.partIndex];
+    if (state.lightboxState.partElapsed >= currentPart.duration) {
+      if (state.lightboxState.partIndex < state.lightboxState.parts.length - 1) {
+        // Seamlessly chain straight into the next part!
+        state.lightboxState.partIndex += 1;
+        state.lightboxState.partElapsed = 0;
+        renderLightbox();
+      } else {
+        // Finished final part
+        state.lightboxState.partElapsed = currentPart.duration;
+        state.lightboxState.playing = false;
+        syncVideoProgressUI();
+        return;
+      }
+    } else {
+      syncVideoProgressUI();
+    }
+    state.lightboxState.rafId = requestAnimationFrame(step);
+  };
+  lb.rafId = requestAnimationFrame(step);
+}
+
+function stopChainedVideo() {
+  if (state.lightboxState && state.lightboxState.rafId) {
+    cancelAnimationFrame(state.lightboxState.rafId);
+    state.lightboxState.rafId = null;
+  }
+}
+
+function syncVideoProgressUI() {
+  const lb = state.lightboxState;
+  if (!lb || lb.mode !== 'video') return;
+  const fills = document.querySelectorAll('.chain-seg-fill');
+  fills.forEach((fill, idx) => {
+    if (idx < lb.partIndex) fill.style.width = '100%';
+    else if (idx === lb.partIndex) {
+      const pct = Math.min(100, (lb.partElapsed / Math.max(1, lb.parts[idx].duration)) * 100);
+      fill.style.width = `${pct}%`;
+    } else {
+      fill.style.width = '0%';
+    }
+  });
+  const timer = document.getElementById('chain-time-readout');
+  if (timer) {
+    const curDur = lb.parts[lb.partIndex].duration;
+    timer.textContent = `${formatDuration(lb.partElapsed)} / ${formatDuration(curDur)}`;
+  }
+  const toggleBtn = document.getElementById('chain-play-toggle');
+  if (toggleBtn) setIcon(toggleBtn, lb.playing ? 'pause' : 'play');
+}
+
+function renderLightbox() {
+  const lb = state.lightboxState;
+  if (!lb) return;
+  const stage = document.getElementById('lightbox-stage');
+  const bottom = document.getElementById('lightbox-bottom');
+  stage.innerHTML = '';
+  bottom.innerHTML = '';
+
+  if (lb.mode === 'gallery') {
+    const item = lb.items[lb.index];
+    const sender = getMember(item.senderId);
+    document.getElementById('lightbox-sender').textContent = memberName(sender);
+    document.getElementById('lightbox-timestamp').textContent = formatExactDateTime(item.timestamp);
+
+    if (item.objectUrl) {
+      const img = document.createElement('img');
+      img.className = 'lightbox-real-media';
+      img.src = item.objectUrl;
+      img.alt = item.caption || t('photoLabel');
+      stage.appendChild(img);
+    } else {
+      const art = el('div', 'lightbox-art');
+      art.appendChild(makeArtLayer(item.art, item.seed ?? item.siblingIndex ?? 0));
+      stage.appendChild(art);
+    }
+
+    if (lb.items.length > 1) {
+      const prev = el('button', 'lightbox-nav-btn prev ripple');
+      setIcon(prev, state.prefs.lang === 'ar' ? 'chevronRight' : 'chevronLeft');
+      prev.addEventListener('click', () => navigateLightbox(-1));
+
+      const next = el('button', 'lightbox-nav-btn next ripple');
+      setIcon(next, state.prefs.lang === 'ar' ? 'chevronLeft' : 'chevronRight');
+      next.addEventListener('click', () => navigateLightbox(1));
+
+      stage.append(prev, next);
+    }
+
+    const cap = state.prefs.lang === 'ar' && item.captionAr ? item.captionAr : item.caption;
+    bottom.appendChild(el('p', 'lightbox-caption', cap || ''));
+  } else {
+    const item = lb.item;
+    const part = lb.parts[lb.partIndex];
+    const sender = getMember(item.senderId);
+    document.getElementById('lightbox-sender').textContent = memberName(sender);
+    document.getElementById('lightbox-timestamp').textContent = formatExactDateTime(item.timestamp);
+
+    if (item.objectUrl) {
+      const v = document.createElement('video');
+      v.className = 'lightbox-real-media';
+      v.src = item.objectUrl;
+      v.controls = true;
+      v.autoplay = true;
+      v.playsInline = true;
+      stage.appendChild(v);
+      bottom.appendChild(el('p', 'lightbox-caption', item.caption || ''));
+      return;
+    }
+
+    const art = el('div', 'lightbox-art is-video');
+    art.appendChild(makeArtLayer(part.art, part.seed || lb.partIndex));
+
+    const overlay = el('div', '');
+    overlay.style.cssText = 'position:relative;z-index:2;text-align:center;padding:24px;text-shadow:0 2px 12px rgba(0,0,0,0.65);';
+    const partTitle = state.prefs.lang === 'ar' && part.titleAr ? part.titleAr : part.title;
+    overlay.append(
+      el('div', 'chain-pill', t('partProgress', { c: lb.partIndex + 1, t: lb.parts.length })),
+      el('h3', 'setup-title', partTitle || item.caption || t('videoLabel'))
+    );
+    overlay.querySelector('h3').style.marginTop = '12px';
+    overlay.querySelector('h3').style.color = '#fff';
+    art.appendChild(overlay);
+    stage.appendChild(art);
+
+    // Segmented progress track showing every chained part seamlessly
+    const segs = el('div', 'chain-segments');
+    lb.parts.forEach((p, idx) => {
+      const track = el('div', 'chain-seg-track');
+      const fill = el('div', 'chain-seg-fill');
+      fill.style.width = idx < lb.partIndex ? '100%' : '0%';
+      track.appendChild(fill);
+      track.addEventListener('click', () => {
+        haptic(8);
+        lb.partIndex = idx;
+        lb.partElapsed = 0;
+        lb.playing = true;
+        stopChainedVideo();
+        renderLightbox();
+        startChainedVideoLoop();
+      });
+      segs.appendChild(track);
+    });
+    bottom.appendChild(segs);
+
+    const ctrl = el('div', 'chain-controls');
+    const grp = el('div', 'chain-btn-group');
+    const playToggle = el('button', 'icon-btn lightbox-icon-btn ripple');
+    playToggle.id = 'chain-play-toggle';
+    setIcon(playToggle, lb.playing ? 'pause' : 'play');
+    playToggle.addEventListener('click', () => {
+      haptic(8);
+      if (lb.playing) {
+        lb.playing = false;
+        stopChainedVideo();
+      } else {
+        if (lb.partIndex === lb.parts.length - 1 && lb.partElapsed >= part.duration) {
+          lb.partIndex = 0;
+          lb.partElapsed = 0;
+          renderLightbox();
+        }
+        lb.playing = true;
+        startChainedVideoLoop();
+      }
+      syncVideoProgressUI();
+    });
+    grp.appendChild(playToggle);
+
+    if (lb.parts.length > 1) {
+      const prevBtn = el('button', 'text-chip ripple', t('prevPart'));
+      prevBtn.style.background = 'rgba(255,255,255,0.16)';
+      prevBtn.style.color = '#fff';
+      prevBtn.addEventListener('click', () => {
+        if (lb.partIndex > 0) {
+          lb.partIndex -= 1;
+          lb.partElapsed = 0;
+          lb.lastTick = performance.now();
+          renderLightbox();
+        }
+      });
+      const nextBtn = el('button', 'text-chip ripple', t('nextPart'));
+      nextBtn.style.background = 'rgba(255,255,255,0.16)';
+      nextBtn.style.color = '#fff';
+      nextBtn.addEventListener('click', () => {
+        if (lb.partIndex < lb.parts.length - 1) {
+          lb.partIndex += 1;
+          lb.partElapsed = 0;
+          lb.lastTick = performance.now();
+          renderLightbox();
+        }
+      });
+      grp.append(prevBtn, nextBtn);
+    }
+
+    const readout = el('span', 'tabular');
+    readout.id = 'chain-time-readout';
+    readout.style.fontSize = '0.82rem';
+    readout.textContent = `${formatDuration(lb.partElapsed)} / ${formatDuration(part.duration)}`;
+    ctrl.append(grp, readout);
+    bottom.appendChild(ctrl);
+  }
+}
+
+function closeLightbox() {
+  stopChainedVideo();
+  state.lightboxState = null;
+  document.getElementById('lightbox').classList.add('hidden');
+  document.getElementById('lightbox-stage').innerHTML = '';
+}
+
+/* ============================================================================
+   SCREEN 3: SETTINGS
+   ============================================================================ */
+
+async function renderSettings() {
+  const host = document.getElementById('settings-content');
+  if (!host) return;
+  host.innerHTML = '';
+
+  /* Group 1: Profile & Appearance */
+  const g1 = el('div', 'settings-group');
+  g1.appendChild(el('h3', 'settings-group-title', t('settingsIdentity')));
+
+  // Which member in the room is you
+  const memberField = el('div', 'm3-field');
+  memberField.append(
+    el('strong', 'm3-field-label', t('memberPickerTitle')),
+    el('small', 'm3-field-hint', t('memberPickerSub'))
+  );
+  const memberChips = el('div', 'member-chip-row');
+  if (FAMILY_MEMBERS.length === 0) {
+    memberChips.appendChild(el('small', 'm3-field-hint', t('noMembersYet')));
+  }
+  FAMILY_MEMBERS.forEach((m) => {
+    const chip = el('button', `member-chip ripple ${state.prefs.memberId === m.id ? 'selected' : ''}`);
+    chip.type = 'button';
+    const dot = el('span', 'member-dot-avatar');
+    applyAvatarToCircle(dot, m);
+    chip.append(dot, el('span', '', memberName(m)));
+    chip.addEventListener('click', async () => {
+      haptic(8);
+      state.prefs.memberId = m.id;
+      await savePrefs();
+      renderDesktopRail();
+      renderChats(false);
+      renderMemories();
+      renderSettings();
+    });
+    memberChips.appendChild(chip);
+  });
+  memberField.appendChild(memberChips);
+  g1.appendChild(memberField);
+
+  g1.appendChild(el('div', 'settings-divider'));
+
+  // Theme Picker
+  const themeField = el('div', 'm3-field');
+  themeField.appendChild(el('strong', 'm3-field-label', t('themeLabel')));
+  const themeSeg = el('div', 'segmented-row');
+  [
+    { id: 'dark', label: t('themeDark') },
+    { id: 'amoled', label: t('themeAmoled') },
+    { id: 'light', label: t('themeLight') },
+    { id: 'system', label: t('themeSystem') }
+  ].forEach((th) => {
+    const btn = el('button', `seg-btn ripple ${state.prefs.theme === th.id ? 'active' : ''}`, th.label);
+    btn.type = 'button';
+    btn.addEventListener('click', async () => {
+      haptic(8);
+      state.prefs.theme = th.id;
+      applyThemeAndPalette();
+      await savePrefs();
+      renderSettings();
+    });
+    themeSeg.appendChild(btn);
+  });
+  themeField.appendChild(themeSeg);
+  g1.appendChild(themeField);
+
+  // Dynamic Color Seed Picker
+  const seedField = el('div', 'm3-field');
+  seedField.appendChild(el('strong', 'm3-field-label', t('colorSeedLabel')));
+  const seedRow = el('div', 'seed-picker');
+  COLOR_SEEDS.forEach((seed) => {
+    const btn = el('button', `seed-btn ripple ${state.prefs.colorSeed === seed.id ? 'active' : ''}`);
+    btn.type = 'button';
+    const sw = el('span', 'seed-swatch');
+    sw.style.background = seed.hex;
+    btn.append(sw, el('span', '', state.prefs.lang === 'ar' ? seed.labelAr : seed.label));
+    btn.addEventListener('click', async () => {
+      haptic(10);
+      state.prefs.colorSeed = seed.id;
+      applyThemeAndPalette();
+      await savePrefs();
+      renderSettings();
+    });
+    seedRow.appendChild(btn);
+  });
+  seedField.appendChild(seedRow);
+  g1.appendChild(seedField);
+
+  // Language Toggle
+  const langField = el('div', 'm3-field');
+  langField.appendChild(el('strong', 'm3-field-label', t('languageLabel')));
+  const langSeg = el('div', 'segmented-row');
+  [
+    { id: 'en', label: 'English' },
+    { id: 'ar', label: 'العربية' }
+  ].forEach((lg) => {
+    const btn = el('button', `seg-btn ripple ${state.prefs.lang === lg.id ? 'active' : ''}`, lg.label);
+    btn.type = 'button';
+    btn.addEventListener('click', async () => {
+      haptic(10);
+      state.prefs.lang = lg.id;
+      applyLanguage();
+      mountStaticIcons();
+      renderDesktopRail();
+      updateTopBar();
+      renderChats(false);
+      renderMemoriesFilters();
+      renderMemories();
+      updateQueueBanner();
+      await savePrefs();
+      renderSettings();
+    });
+    langSeg.appendChild(btn);
+  });
+  langField.appendChild(langSeg);
+  g1.appendChild(langField);
+
+  host.appendChild(g1);
+
+  /* Group 2: Connection & Sync */
+  const g2 = el('div', 'settings-group');
+  g2.appendChild(el('h3', 'settings-group-title', t('settingsConnection')));
+
+  // Bot Token field (password + eye)
+  const tokField = el('div', 'm3-field');
+  tokField.appendChild(el('label', 'm3-field-label', t('botTokenLabel')));
+  const tokWrap = el('div', 'm3-input-wrap');
+  const tokInput = el('input', 'm3-input mono');
+  tokInput.type = 'password';
+  tokInput.id = 'settings-token';
+  tokInput.value = state.config?.botToken || '';
+  const tokEye = el('button', 'icon-btn eye-btn ripple');
+  tokEye.type = 'button';
+  tokEye.dataset.toggleVisibility = 'settings-token';
+  setIcon(tokEye, 'eye');
+  tokWrap.append(tokInput, tokEye);
+  tokField.appendChild(tokWrap);
+  g2.appendChild(tokField);
+
+  // Worker URL field (password + eye)
+  const wrkField = el('div', 'm3-field');
+  wrkField.appendChild(el('label', 'm3-field-label', t('workerUrlLabel')));
+  const wrkWrap = el('div', 'm3-input-wrap');
+  const wrkInput = el('input', 'm3-input mono');
+  wrkInput.type = 'password';
+  wrkInput.id = 'settings-worker';
+  wrkInput.value = state.config?.workerUrl || '';
+  const wrkEye = el('button', 'icon-btn eye-btn ripple');
+  wrkEye.type = 'button';
+  wrkEye.dataset.toggleVisibility = 'settings-worker';
+  setIcon(wrkEye, 'eye');
+  wrkWrap.append(wrkInput, wrkEye);
+  wrkField.appendChild(wrkWrap);
+  g2.appendChild(wrkField);
+
+  const credErr = el('p', 'm3-field-error');
+  g2.appendChild(credErr);
+
+  const saveCredBtn = el('button', 'm3-btn m3-btn-tonal ripple', t('saveCredentials'));
+  saveCredBtn.type = 'button';
+  saveCredBtn.addEventListener('click', async () => {
+    const okT = validateBotToken(tokInput.value);
+    const okW = validateWorkerUrl(wrkInput.value);
+    tokWrap.classList.toggle('invalid', !okT);
+    wrkWrap.classList.toggle('invalid', !okW);
+    if (!okT || !okW) {
+      credErr.textContent = !okT ? t('invalidToken') : t('invalidWorker');
+      haptic([24, 30, 24]);
+      return;
+    }
+    credErr.textContent = '';
+    haptic(12);
+    await saveConfig(tokInput.value, wrkInput.value);
+    showSnackbar(t('credentialsSaved'));
+  });
+  g2.appendChild(saveCredBtn);
+
+  g2.appendChild(el('div', 'settings-divider'));
+
+  // Notification toggle
+  const notifRow = el('div', 'settings-row');
+  const notifText = el('div', 'settings-row-text');
+  notifText.append(el('strong', '', t('notificationsLabel')), el('small', '', t('notificationsSub')));
+  const notifSw = el('button', 'm3-switch');
+  notifSw.type = 'button';
+  notifSw.setAttribute('role', 'switch');
+  notifSw.setAttribute('aria-checked', String(state.prefs.notifications));
+  notifSw.addEventListener('click', async () => {
+    haptic(10);
+    state.prefs.notifications = !state.prefs.notifications;
+    notifSw.setAttribute('aria-checked', String(state.prefs.notifications));
+    await savePrefs();
+    await registerPush({ enabled: state.prefs.notifications, memberId: state.prefs.memberId, config: state.config });
+  });
+  notifRow.append(notifText, notifSw);
+  g2.appendChild(notifRow);
+
+  host.appendChild(g2);
+
+  /* Group 3: Storage, PWA Install & Reset Connection */
+  const g3 = el('div', 'settings-group');
+  g3.appendChild(el('h3', 'settings-group-title', t('settingsStorage')));
+
+  // Storage usage display
+  const storageText = el('div', 'settings-row-text');
+  storageText.append(
+    el('strong', '', t('storageUsage')),
+    el('small', '', t('storageSub', { msgs: state.messages.length, q: state.outbox.length }))
+  );
+  const bar = el('div', 'storage-bar');
+  const segDb = el('div', 'storage-seg-db');
+  const segCache = el('div', 'storage-seg-cache');
+  bar.append(segDb, segCache);
+  const statsRow = el('div', 'storage-stats-row mono tabular');
+  g3.append(storageText, bar, statsRow);
+
+  // Calculate real storage usage asynchronously
+  estimateStorage().then((est) => {
+    const quota = Math.max(est.quota, est.usage * 1.2, 5 * 1024 * 1024);
+    const dbPct = Math.max(8, Math.min(72, (est.dbBytes / quota) * 100));
+    const cachePct = Math.max(4, Math.min(60, (est.cacheBytes / quota) * 100));
+    segDb.style.width = `${dbPct}%`;
+    segCache.style.width = `${cachePct}%`;
+    statsRow.textContent = `${t('dbLabel')}: ${formatBytes(est.dbBytes)} · ${t('cacheLabel')}: ${formatBytes(est.cacheBytes)} · ${t('quotaLabel')}: ${formatBytes(est.quota)}`;
+  });
+
+  // PWA Install Row (when not running standalone)
+  const installSlot = el('div', '');
+  renderInstallControl(installSlot, false);
+  if (installSlot.childNodes.length > 0) {
+    g3.appendChild(installSlot);
+  }
+
+  const actionsRow = el('div', 'settings-actions-row');
+  const clearBtn = el('button', 'm3-btn m3-btn-outlined ripple', t('clearCache'));
+  clearBtn.type = 'button';
+  clearBtn.addEventListener('click', () => {
+    haptic(8);
+    openConfirmSheet(t('clearCacheConfirmTitle'), t('clearCacheConfirmBody'), t('clearCache'), async () => {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      showSnackbar(t('cacheCleared'));
+      renderSettings();
+    });
+  });
+
+  const resetBtn = el('button', 'm3-btn m3-btn-danger ripple', t('resetConnection'));
+  resetBtn.type = 'button';
+  resetBtn.addEventListener('click', () => {
+    haptic([14, 24]);
+    openConfirmSheet(t('resetConfirmTitle'), t('resetConfirmBody'), t('confirmReset'), async () => {
+      state.config = null;
+      state.prefs.approvalStatus = 'none';
+      state.setupAvatarDataUrl = null;
+      await dbClear('config');
+      await savePrefs();
+      showSetupScreen('form');
+    }, true);
+  });
+
+  actionsRow.append(clearBtn, resetBtn);
+  g3.appendChild(actionsRow);
+  host.appendChild(g3);
+}
+
+async function estimateStorage() {
+  const approxDbBytes = new Blob([JSON.stringify(state.messages), JSON.stringify(state.outbox)]).size + 24576;
+  let usage = approxDbBytes;
+  let quota = 50 * 1024 * 1024;
+  if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+    try {
+      const est = await navigator.storage.estimate();
+      if (est.usage) usage = est.usage;
+      if (est.quota) quota = est.quota;
+    } catch {
+      // Fallback to approx size
+    }
+  }
+  let cacheBytes = Math.max(0, usage - approxDbBytes);
+  if (cacheBytes === 0 && 'caches' in window) {
+    try {
+      const keys = await caches.keys();
+      cacheBytes = keys.length * 42000;
+    } catch {
+      // ignore
+    }
+  }
+  return { dbBytes: approxDbBytes, cacheBytes, usage, quota };
+}
+
+/* ============================================================================
+   SERVICE WORKER & PWA INSTALL PROMPT
+   ============================================================================ */
+
+function registerServiceWorker() {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {
+        // Ignore registration errors in restricted sandboxes
+      });
+    });
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      if (e.data && e.data.type === 'FLUSH_OUTBOX' && !state.isOfflineEffective()) {
+        flushOutbox();
+      }
+      if (e.data && e.data.type === 'NEW_MESSAGE') {
+        refreshFromWorker();
+      }
+    });
+  }
+}
+
+function setupPWAInstallHandlers() {
+  state.isInstalled =
+    window.matchMedia('(display-mode: standalone)').matches ||
+    window.navigator.standalone === true;
+
+  const isIOS = /iphone|ipad|ipod/.test(window.navigator.userAgent.toLowerCase());
+  const headerBtn = document.getElementById('header-install-btn');
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    state.deferredInstallPrompt = e;
+    if (headerBtn && !state.isInstalled) {
+      headerBtn.hidden = false;
+      headerBtn.onclick = triggerInstall;
+    }
+    renderInstallControl(document.getElementById('rail-install-slot'), true);
+    if (state.activeTab === 'settings') renderSettings();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    state.isInstalled = true;
+    state.deferredInstallPrompt = null;
+    if (headerBtn) headerBtn.hidden = true;
+    renderInstallControl(document.getElementById('rail-install-slot'), true);
+    if (state.activeTab === 'settings') renderSettings();
+  });
+
+  if (isIOS && !state.isInstalled && headerBtn) {
+    headerBtn.hidden = false;
+    headerBtn.onclick = () => openConfirmSheet(t('iosGuideTitle'), t('iosGuideBody'), t('cancel'), () => {});
+  }
+  renderInstallControl(document.getElementById('rail-install-slot'), true);
+}
+
+async function triggerInstall() {
+  if (!state.deferredInstallPrompt) return;
+  haptic(10);
+  await state.deferredInstallPrompt.prompt();
+  const { outcome } = await state.deferredInstallPrompt.userChoice;
+  if (outcome === 'accepted') {
+    state.isInstalled = true;
+    state.deferredInstallPrompt = null;
+  }
+}
+
+function renderInstallControl(slot, compact = false) {
+  if (!slot) return;
+  slot.innerHTML = '';
+  if (state.isInstalled) return;
+  const isIOS = /iphone|ipad|ipod/.test(window.navigator.userAgent.toLowerCase());
+  if (!state.deferredInstallPrompt && !isIOS) return;
+
+  if (compact) {
+    const btn = el('button', 'm3-btn m3-btn-tonal ripple', state.deferredInstallPrompt ? t('installBtn') : t('iosInstallBtn'));
+    btn.type = 'button';
+    btn.style.width = '100%';
+    btn.addEventListener('click', () => {
+      if (state.deferredInstallPrompt) triggerInstall();
+      else openSheet(t('iosGuideTitle'), (b) => b.appendChild(el('p', 'setup-subtitle', t('iosGuideBody'))));
+    });
+    slot.appendChild(btn);
+    return;
+  }
+
+  const row = el('div', 'settings-row');
+  const txt = el('div', 'settings-row-text');
+  txt.append(el('strong', '', t('installApp')), el('small', '', t('installSub')));
+  const btn = el('button', 'm3-btn m3-btn-filled ripple', state.deferredInstallPrompt ? t('installBtn') : t('iosInstallBtn'));
+  btn.type = 'button';
+  btn.style.minHeight = '40px';
+  btn.style.padding = '0 16px';
+  btn.addEventListener('click', () => {
+    if (state.deferredInstallPrompt) triggerInstall();
+    else openSheet(t('iosGuideTitle'), (b) => b.appendChild(el('p', 'setup-subtitle', t('iosGuideBody'))));
+  });
+  row.append(txt, btn);
+  slot.appendChild(row);
+}
+
+/* ============================================================================
+   CIRCULAR PROFILE PHOTO CROPPER
+   ============================================================================ */
+
+function openAvatarCropper(file) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      const stage = document.getElementById('crop-stage');
+      const cropImg = document.getElementById('crop-image');
+      const modal = document.getElementById('avatar-crop-modal');
+      const zoomInput = document.getElementById('crop-zoom');
+
+      modal.classList.remove('hidden');
+      const stageSize = stage.clientWidth || 280;
+      const circleDiameter = Math.max(120, stageSize - 28); // matches inset: 14px mask
+      const minScale = circleDiameter / Math.min(img.naturalWidth, img.naturalHeight);
+
+      state.cropState = {
+        img,
+        stageSize,
+        circleDiameter,
+        baseScale: minScale,
+        zoom: 1,
+        offsetX: 0,
+        offsetY: 0
+      };
+
+      cropImg.src = reader.result;
+      cropImg.style.width = `${img.naturalWidth * minScale}px`;
+      cropImg.style.height = `${img.naturalHeight * minScale}px`;
+      zoomInput.value = '1';
+      applyCropTransform();
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function clampCropOffset() {
+  const c = state.cropState;
+  if (!c) return;
+  const drawW = c.img.naturalWidth * c.baseScale * c.zoom;
+  const drawH = c.img.naturalHeight * c.baseScale * c.zoom;
+  const maxX = Math.max(0, (drawW - c.circleDiameter) / 2);
+  const maxY = Math.max(0, (drawH - c.circleDiameter) / 2);
+  c.offsetX = Math.max(-maxX, Math.min(maxX, c.offsetX));
+  c.offsetY = Math.max(-maxY, Math.min(maxY, c.offsetY));
+}
+
+function applyCropTransform() {
+  const c = state.cropState;
+  const cropImg = document.getElementById('crop-image');
+  if (!c || !cropImg) return;
+  clampCropOffset();
+  cropImg.style.transform = `translate(calc(-50% + ${c.offsetX}px), calc(-50% + ${c.offsetY}px)) scale(${c.zoom})`;
+}
+
+function closeAvatarCropper() {
+  state.cropState = null;
+  const modal = document.getElementById('avatar-crop-modal');
+  if (modal) modal.classList.add('hidden');
+}
+
+function saveCroppedAvatar() {
+  const c = state.cropState;
+  if (!c) return;
+  haptic([10, 14]);
+  const outSize = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = outSize;
+  canvas.height = outSize;
+  const ctx = canvas.getContext('2d');
+
+  // Clip strictly to a circle
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(outSize / 2, outSize / 2, outSize / 2, 0, Math.PI * 2);
+  ctx.closePath();
+  ctx.clip();
+
+  const ratio = outSize / c.circleDiameter;
+  const drawW = c.img.naturalWidth * c.baseScale * c.zoom * ratio;
+  const drawH = c.img.naturalHeight * c.baseScale * c.zoom * ratio;
+  const dx = outSize / 2 + c.offsetX * ratio - drawW / 2;
+  const dy = outSize / 2 + c.offsetY * ratio - drawH / 2;
+  ctx.drawImage(c.img, dx, dy, drawW, drawH);
+  ctx.restore();
+
+  state.setupAvatarDataUrl = canvas.toDataURL('image/png');
+  closeAvatarCropper();
+  updateSetupAvatarPreview();
+
+  const circle = document.getElementById('setup-avatar-picker-btn');
+  if (circle) {
+    circle.classList.remove('pop');
+    void circle.offsetWidth;
+    circle.classList.add('pop');
+  }
+}
+
+function bindAvatarCropperEvents() {
+  const stage = document.getElementById('crop-stage');
+  const zoomInput = document.getElementById('crop-zoom');
+  let dragging = false;
+  let startX = 0;
+  let startY = 0;
+  let startOffsetX = 0;
+  let startOffsetY = 0;
+
+  stage.addEventListener('pointerdown', (e) => {
+    if (!state.cropState) return;
+    dragging = true;
+    startX = e.clientX;
+    startY = e.clientY;
+    startOffsetX = state.cropState.offsetX;
+    startOffsetY = state.cropState.offsetY;
+    stage.setPointerCapture(e.pointerId);
+  });
+
+  stage.addEventListener('pointermove', (e) => {
+    if (!dragging || !state.cropState) return;
+    state.cropState.offsetX = startOffsetX + (e.clientX - startX);
+    state.cropState.offsetY = startOffsetY + (e.clientY - startY);
+    applyCropTransform();
+  });
+
+  const endDrag = () => { dragging = false; };
+  stage.addEventListener('pointerup', endDrag);
+  stage.addEventListener('pointercancel', endDrag);
+
+  stage.addEventListener('wheel', (e) => {
+    if (!state.cropState) return;
+    e.preventDefault();
+    const next = Math.max(1, Math.min(3, state.cropState.zoom - e.deltaY * 0.0018));
+    state.cropState.zoom = next;
+    zoomInput.value = String(next.toFixed(2));
+    applyCropTransform();
+  }, { passive: false });
+
+  zoomInput.addEventListener('input', () => {
+    if (!state.cropState) return;
+    state.cropState.zoom = parseFloat(zoomInput.value) || 1;
+    applyCropTransform();
+  });
+
+  document.getElementById('crop-backdrop').addEventListener('click', closeAvatarCropper);
+  document.getElementById('crop-close-btn').addEventListener('click', closeAvatarCropper);
+  document.getElementById('crop-cancel-btn').addEventListener('click', closeAvatarCropper);
+  document.getElementById('crop-save-btn').addEventListener('click', saveCroppedAvatar);
+}
+
+// Kick off Family Room
+init();
