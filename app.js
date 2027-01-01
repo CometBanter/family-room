@@ -1699,8 +1699,11 @@ async function refreshFromWorker() {
     renderChats(false);
     renderDesktopRail();
     if (state.activeTab === 'memories') renderMemories();
-  } catch {
-    // offline or not approved yet: keep showing what we have
+  } catch (err) {
+    if (err && err.code === 'not_approved') {
+      handleDeviceRevoked();
+    }
+    // otherwise offline: keep showing what we have
   }
 }
 
@@ -1801,9 +1804,25 @@ function updateSetupAvatarPreview() {
   }
 }
 
+let revokeHandled = false;
+
+async function handleDeviceRevoked() {
+  if (revokeHandled || state.prefs.approvalStatus === 'pending') return;
+  revokeHandled = true;
+  state.prefs.approvalStatus = 'pending';
+  await savePrefs();
+  stopApprovalWatch();
+  showSetupScreen('approval');
+  startApprovalWatch();
+  requestJoinApproval({
+    name: state.prefs.profileName || '',
+    avatarDataUrl: state.prefs.profileAvatar || null
+  }).catch(() => {});
+}
+
 function startApprovalWatch() {
   stopApprovalWatch();
-  state.approvalTimer = setInterval(() => pollApprovalOnce(false), 4000);
+  state.approvalTimer = setInterval(() => pollApprovalOnce(false), 2000);
   pollApprovalOnce(false);
 }
 
@@ -1819,6 +1838,7 @@ async function pollApprovalOnce(manual) {
     const res = await checkJoinApproval();
     if (res.status === 'approved') {
       stopApprovalWatch();
+      revokeHandled = false;
       state.prefs.approvalStatus = 'approved';
       await savePrefs();
       showSnackbar(t('approvedToast'));
@@ -2862,7 +2882,11 @@ async function processOutboxItem(entry) {
     await dbPut('outbox', entry);
     syncMessageStatus(entry.id, 'failed');
     haptic([24, 30, 24]);
-    showSnackbar(entry.error);
+    if (err && err.code === 'not_approved') {
+      handleDeviceRevoked();
+    } else {
+      showSnackbar(entry.error);
+    }
     updateQueueBanner();
     refreshQueueSheetIfOpen();
   }
