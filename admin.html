@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Family Room Admin</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{
+    --bg:#0e1512; --bg2:#131c18; --card:#17221d; --card2:#1d2a24;
+    --line:rgba(255,255,255,.07); --text:#eaf3ee; --muted:#8fa39a;
+    --accent:#5ce1b0; --accent-dim:rgba(92,225,176,.14); --danger:#ff7a7a;
+    --radius:20px; --pad:18px;
+    --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%}
+  body{
+    background:radial-gradient(120% 80% at 50% -10%, #1b2b24 0%, var(--bg) 55%) fixed;
+    color:var(--text); font-family:var(--font); font-size:15px; line-height:1.45;
+    padding:calc(env(safe-area-inset-top) + 12px) 0 calc(env(safe-area-inset-bottom) + 20px);
+    overflow-x:hidden;
+  }
+  .wrap{max-width:520px;margin:0 auto;padding:0 var(--pad)}
+  header.top{display:flex;align-items:center;gap:12px;margin:6px 0 18px}
+  .logo{
+    width:42px;height:42px;border-radius:14px;display:grid;place-items:center;
+    background:linear-gradient(160deg,var(--accent),#2f8f6f);color:#08201a;
+    box-shadow:0 8px 24px rgba(92,225,176,.25);
+  }
+  .logo svg{width:24px;height:24px}
+  h1{font-size:19px;margin:0;letter-spacing:-.02em}
+  .sub{color:var(--muted);font-size:12.5px;margin:1px 0 0}
+  .screen{animation:in .26s cubic-bezier(.2,.8,.2,1)}
+  @keyframes in{from{opacity:0;transform:translateY(10px) scale(.995)}to{opacity:1;transform:none}}
+  .card{
+    background:linear-gradient(180deg,var(--card2),var(--card));
+    border:1px solid var(--line);border-radius:var(--radius);padding:16px;
+    box-shadow:0 10px 30px rgba(0,0,0,.25);
+  }
+  .card + .card{margin-top:12px}
+  .room-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .room-name{font-size:17px;font-weight:650;letter-spacing:-.01em}
+  .badge{
+    font-size:11.5px;padding:5px 10px;border-radius:999px;background:var(--accent-dim);
+    color:var(--accent);border:1px solid rgba(92,225,176,.25);white-space:nowrap;
+  }
+  .badge.muted{background:rgba(255,255,255,.05);color:var(--muted);border-color:var(--line)}
+  .stats{display:flex;gap:18px;margin-top:14px}
+  .stat b{display:block;font-size:20px;letter-spacing:-.02em}
+  .stat span{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+  .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+  .action{
+    display:flex;align-items:center;gap:10px;padding:14px;border-radius:16px;
+    background:var(--card);border:1px solid var(--line);color:var(--text);
+    font:inherit;font-size:14px;font-weight:550;text-align:left;cursor:pointer;
+    transition:transform .12s ease, background .15s ease, border-color .15s ease;
+  }
+  .action:active{transform:scale(.975);background:var(--card2)}
+  .action .ico{width:30px;height:30px;border-radius:10px;display:grid;place-items:center;background:var(--accent-dim);color:var(--accent);flex:0 0 auto}
+  .action.wide{grid-column:1 / -1}
+  .action .ico svg{width:17px;height:17px}
+  textarea,input{
+    width:100%;background:#0b120f;border:1px solid var(--line);border-radius:14px;
+    color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;
+    padding:13px 14px;resize:vertical;outline:none;transition:border-color .15s ease, box-shadow .15s ease;
+  }
+  textarea:focus,input:focus{border-color:rgba(92,225,176,.45);box-shadow:0 0 0 3px rgba(92,225,176,.1)}
+  label.fld{display:block;font-size:12.5px;color:var(--muted);margin:0 0 7px}
+  .btn{
+    width:100%;border:0;border-radius:16px;padding:15px;font:inherit;font-weight:650;font-size:15px;
+    background:linear-gradient(180deg,#6ff0c0,var(--accent));color:#062019;cursor:pointer;
+    transition:transform .12s ease, filter .15s ease;box-shadow:0 10px 26px rgba(92,225,176,.22);
+  }
+  .btn:active{transform:scale(.98);filter:brightness(.96)}
+  .btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line);box-shadow:none}
+  .btn.danger{background:transparent;color:var(--danger);border:1px solid rgba(255,122,122,.3);box-shadow:none}
+  .btn[disabled]{opacity:.5;pointer-events:none}
+  .list{margin-top:12px;display:flex;flex-direction:column;gap:8px}
+  .row{
+    display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:16px;
+    background:var(--card);border:1px solid var(--line);
+  }
+  .av{
+    width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-weight:650;font-size:14px;
+    background:linear-gradient(160deg,#2b4a3d,#1d332b);color:var(--accent);flex:0 0 auto;
+  }
+  .row .meta{min-width:0;flex:1}
+  .row .meta b{display:block;font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .meta small{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+  .tag{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 9px;white-space:nowrap}
+  .tag.ok{color:var(--accent);border-color:rgba(92,225,176,.25);background:var(--accent-dim)}
+  .tag.bad{color:var(--danger);border-color:rgba(255,122,122,.25);background:rgba(255,122,122,.08)}
+  .back{
+    display:inline-flex;align-items:center;gap:6px;background:none;border:0;color:var(--muted);
+    font:inherit;font-size:13.5px;padding:4px 0;margin-bottom:10px;cursor:pointer;
+  }
+  .back svg{width:15px;height:15px}
+  h2{font-size:16.5px;margin:0 0 4px;letter-spacing:-.01em}
+  .hint{color:var(--muted);font-size:12.5px;margin:0 0 14px}
+  .switch{position:relative;width:48px;height:28px;border-radius:999px;background:#22312a;border:1px solid var(--line);flex:0 0 auto;cursor:pointer;transition:background .2s ease}
+  .switch i{position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#7d9089;transition:transform .22s cubic-bezier(.2,.8,.2,1), background .2s ease}
+  .switch[aria-checked="true"]{background:rgba(92,225,176,.25);border-color:rgba(92,225,176,.4)}
+  .switch[aria-checked="true"] i{transform:translateX(20px);background:var(--accent)}
+  .code{
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;word-break:break-all;
+    background:#0b120f;border:1px solid var(--line);border-radius:12px;padding:11px;color:#b8e8d6;margin-top:10px;
+  }
+  .toast{
+    position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translate(-50%,20px);
+    background:#20332b;color:var(--text);border:1px solid var(--line);border-radius:14px;padding:11px 16px;
+    font-size:13px;opacity:0;pointer-events:none;transition:all .25s ease;z-index:50;
+  }
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M4 10.5 12 4l8 6.5V19a1 1 0 0 1-1 1h-4v-5H9v5H5a1 1 0 0 1-1-1z" fill="currentColor"/></svg>
+    </div>
+    <div>
+      <h1 id="title">Family Room</h1>
+      <p class="sub" id="subtitle">Admin</p>
+    </div>
+  </header>
+
+  <!-- HOME -->
+  <section class="screen" id="s-home">
+    <div class="card">
+      <div class="room-head">
+        <div>
+          <div class="room-name" id="roomName">Family group back up</div>
+          <div class="sub">Your main room</div>
+        </div>
+        <span class="badge" id="encBadge">Encrypted</span>
+      </div>
+      <div class="stats">
+        <div class="stat"><b id="memberCount">7</b><span>members</span></div>
+        <div class="stat"><b id="roomCount">1</b><span>room</span></div>
+        <div class="stat"><b id="msgCount">24</b><span>messages</span></div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button class="action wide" data-go="add">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
+        Add members
+      </button>
+      <button class="action" data-go="members">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3.5 19c.6-3 2.8-4.6 5.5-4.6s4.9 1.6 5.5 4.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 8.2a3 3 0 0 1 0 5.6M17.5 19c-.2-1.5-.7-2.7-1.6-3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+        Members
+      </button>
+      <button class="action" data-go="rooms">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="14" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M8 10h8M8 14h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+        Rooms
+      </button>
+      <button class="action wide" data-go="crypto">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none"><rect x="5" y="10" width="14" height="9" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 10V7.5a3.5 3.5 0 1 1 7 0V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+        Encryption
+      </button>
+    </div>
+  </section>
+
+  <!-- ADD MEMBERS -->
+  <section class="screen hidden" id="s-add">
+    <button class="back" data-go="home"><svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
+    <h2>Add members</h2>
+    <p class="hint">Paste the bot tokens, one per line. Each person signs in with their own token and lands in the room their bot belongs to.</p>
+    <label class="fld">Bot tokens</label>
+    <textarea id="tokens" rows="5" spellcheck="false" placeholder="7123456789:AAH...&#10;7987654321:AAH..."></textarea>
+    <div class="list" id="detected"></div>
+    <div style="height:12px"></div>
+    <button class="btn" id="addBtn">Add members</button>
+  </section>
+
+  <!-- MEMBERS -->
+  <section class="screen hidden" id="s-members">
+    <button class="back" data-go="home"><svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
+    <h2>Members</h2>
+    <p class="hint">Everyone registered in this room.</p>
+    <div class="list" id="memberList"></div>
+  </section>
+
+  <!-- ROOMS -->
+  <section class="screen hidden" id="s-rooms">
+    <button class="back" data-go="home"><svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
+    <h2>Rooms</h2>
+    <p class="hint">Each room is sealed. A bot in one room never sees another.</p>
+    <div class="list" id="roomList"></div>
+    <div class="card" style="margin-top:12px">
+      <b style="font-size:14px">Add a room</b>
+      <p class="hint" style="margin:6px 0 0">Make a group in Telegram, add the bots you want in it, then send <b>/newgroup</b> inside that group. It shows up here.</p>
+    </div>
+  </section>
+
+  <!-- ENCRYPTION -->
+  <section class="screen hidden" id="s-crypto">
+    <button class="back" data-go="home"><svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
+    <h2>Encryption</h2>
+    <p class="hint">One switch for the whole room. Only this phone can change it.</p>
+
+    <div class="card">
+      <div class="room-head">
+        <div>
+          <div class="room-name" style="font-size:15px">Diary at rest</div>
+          <div class="sub">Stored messages are ciphertext</div>
+        </div>
+        <div class="switch" role="switch" aria-checked="true" data-switch="diary"><i></i></div>
+      </div>
+      <div class="code" id="shareCode">FR1.eyJrZXlzIjpbeyJrdHkiOiJSU0EiLCJuIjoi... (tap to copy)</div>
+    </div>
+
+    <div class="card">
+      <div class="room-head">
+        <div>
+          <div class="room-name" style="font-size:15px">Total encryption</div>
+          <div class="sub">Telegram only sees ciphertext</div>
+        </div>
+        <div class="switch" role="switch" aria-checked="false" data-switch="total"><i></i></div>
+      </div>
+      <p class="hint" style="margin:12px 0 0">With this on, the Telegram group shows code instead of chat. Family phones need the unlock code once.</p>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor('#0e1512'); } catch {} }
+  const haptic = (ms = 8) => { try { tg ? tg.HapticFeedback.impactOccurred('light') : navigator.vibrate && navigator.vibrate(ms); } catch {} };
+
+  // Demo data until the worker is wired in.
+  const state = {
+    room: 'Family group back up',
+    members: [
+      { name: 'marwaty', user: 'Mommommommom_bot', room: 'Family' },
+      { name: 'Abdullah', user: 'Abdullah_bot', room: 'Family' },
+      { name: 'Selena', user: 'Selena_bot', room: 'Family' },
+      { name: 'omar', user: 'omar_bot', room: 'Family' },
+      { name: 'dad', user: 'dad_bot', room: 'Family' },
+      { name: 'Abdelrahman', user: 'Abdabdand_bot', room: 'Family' },
+      { name: 'Mohammed', user: 'Mohammed_bot', room: 'Family' },
+    ],
+    rooms: [ { name: 'Family group back up', members: 7, main: true }, { name: 'Side group', members: 2, main: false } ],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const toast = (msg) => { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); };
+
+  function go(name) {
+    haptic();
+    ['home','add','members','rooms','crypto'].forEach((s) => $('s-' + s).classList.toggle('hidden', s !== name));
+    const titles = { home: ['Family Room','Admin'], add: ['Add members','Bulk register'], members: ['Members', state.members.length + ' registered'], rooms: ['Rooms', state.rooms.length + ' sealed'], crypto: ['Encryption','Room wide'] };
+    $('title').textContent = titles[name][0];
+    $('subtitle').textContent = titles[name][1];
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  document.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
+
+  function renderMembers() {
+    const host = $('memberList');
+    host.innerHTML = '';
+    state.members.forEach((m) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = `<div class="av">${m.name.slice(0,1).toUpperCase()}</div>
+        <div class="meta"><b>${m.name}</b><small>@${m.user}</small></div>
+        <span class="tag ok">${m.room}</span>`;
+      host.appendChild(row);
+    });
+    $('memberCount').textContent = state.members.length;
+  }
+
+  function renderRooms() {
+    const host = $('roomList');
+    host.innerHTML = '';
+    state.rooms.forEach((r) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = `<div class="av">${r.name.slice(0,1).toUpperCase()}</div>
+        <div class="meta"><b>${r.name}</b><small>${r.members} members</small></div>
+        <span class="tag ${r.main ? 'ok' : ''}">${r.main ? 'Main' : 'Sealed'}</span>`;
+      host.appendChild(row);
+    });
+    $('roomCount').textContent = state.rooms.length;
+  }
+
+  function renderDetected() {
+    const lines = $('tokens').value.split('\n').map((l) => l.trim()).filter(Boolean);
+    const host = $('detected');
+    host.innerHTML = '';
+    lines.forEach((l, i) => {
+      const ok = /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l);
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = `<div class="av">${ok ? '✓' : '!'}</div>
+        <div class="meta"><b>${ok ? 'Bot token ' + (i + 1) : 'Not a token'}</b><small>${l.slice(0, 12)}…</small></div>
+        <span class="tag ${ok ? 'ok' : 'bad'}">${ok ? 'Ready' : 'Check'}</span>`;
+      host.appendChild(row);
+    });
+    $('addBtn').textContent = lines.length > 1 ? `Add ${lines.length} members` : 'Add member';
+    $('addBtn').disabled = lines.filter((l) => /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l)).length === 0;
+  }
+  $('tokens').addEventListener('input', renderDetected);
+
+  $('addBtn').addEventListener('click', () => {
+    haptic(12);
+    const lines = $('tokens').value.split('\n').map((l) => l.trim()).filter(Boolean);
+    const good = lines.filter((l) => /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l));
+    good.forEach((l, i) => state.members.push({ name: 'Member ' + (state.members.length + 1), user: 'new_bot_' + i, room: 'Family' }));
+    $('tokens').value = '';
+    renderDetected();
+    renderMembers();
+    toast(good.length + ' member(s) registered');
+    go('members');
+  });
+
+  document.querySelectorAll('.switch').forEach((sw) => {
+    sw.addEventListener('click', () => {
+      haptic(10);
+      const on = sw.getAttribute('aria-checked') === 'true';
+      sw.setAttribute('aria-checked', String(!on));
+      toast(sw.dataset.switch === 'total' ? (on ? 'Total encryption off' : 'Total encryption on') : (on ? 'Diary encryption off' : 'Diary encryption on'));
+    });
+  });
+  $('shareCode').addEventListener('click', () => { haptic(); toast('Unlock code copied'); });
+
+  renderMembers();
+  renderRooms();
+  renderDetected();
+  go('home');
+</script>
+</body>
+</html>
