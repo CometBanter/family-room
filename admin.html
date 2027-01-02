@@ -334,7 +334,12 @@
       const row = document.createElement('div');
       row.className = 'row';
       const room = (m.rooms && m.rooms[0]) || 'No room';
-      const tagText = m.status === 'approved' ? (m.rooms && m.rooms.length > 1 ? m.rooms.length + ' rooms' : (snapshot.rooms.some((r) => r.main && r.title === room) ? 'Main' : room)) : m.status;
+      const liveRooms = Array.isArray(m.botRoomIds) ? m.botRoomIds : null;
+      const tagText = m.status !== 'approved'
+        ? m.status
+        : liveRooms
+          ? (liveRooms.length === 0 ? 'No room' : liveRooms.length > 1 ? liveRooms.length + ' rooms' : (snapshot.rooms.some((r) => r.main && r.id === liveRooms[0]) ? 'Main' : 'Side room'))
+          : (m.rooms && m.rooms.length ? m.rooms[0] : 'No room');
       row.innerHTML = '<div class="av">' + String(m.name || '?').slice(0, 1).toUpperCase() + '</div>' +
         '<div class="meta"><b>' + esc(m.name) + '</b><small>@' + esc(m.username || 'bot') + '</small></div>' +
         '<span class="tag ' + (m.status === 'approved' ? 'ok' : 'bad') + '">' + esc(tagText) + '</span>';
@@ -356,12 +361,12 @@
     const panel = document.createElement('div');
     panel.className = 'card rooms-panel';
     panel.style.margin = '4px 0 12px';
-    const available = (m.botRoomIds && m.botRoomIds.length) ? m.botRoomIds : (m.roomIds || []);
+    const available = Array.isArray(m.botRoomIds) ? m.botRoomIds : (m.roomIds || []);
     const titles = {};
     (snapshot.rooms || []).forEach((r) => { titles[r.id] = r.title; });
     panel.appendChild(el('b', '', 'Rooms for ' + (m.name || 'member')));
     if (!available.length) {
-      panel.appendChild(el('p', 'hint', 'This bot is not in any room yet. Add it to a group in Telegram first.'));
+      panel.appendChild(el('p', 'hint', 'This bot is not in any room right now. Add it to a group in Telegram, then reopen this screen.'));
       row.after(panel);
       return;
     }
@@ -412,7 +417,7 @@
       row.className = 'row';
       row.innerHTML = '<div class="av">' + String(r.title || 'R').slice(0, 1).toUpperCase() + '</div>' +
         '<div class="meta"><b>' + esc(r.title) + '</b><small>' + r.members + ' members</small></div>' +
-        '<span class="tag ' + (r.main ? 'ok' : '') + '">' + (r.main ? 'Main' : 'Sealed') + '</span>';
+        '<span class="tag ' + (r.main ? 'ok' : '') + '">' + (r.main ? 'Main' : 'Side') + '</span>';
       host.appendChild(row);
     });
   }
