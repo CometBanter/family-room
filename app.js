@@ -2228,6 +2228,7 @@ async function wipeLocalSession() {
     state.gallery = [];
     state.outbox = [];
     state.groups = [];
+    state.memberPhotos = {};
     state.prefs.activeGroup = null;
     state.roomPrompted = false;
     await savePrefs();
@@ -4072,6 +4073,7 @@ async function openGroupsSheet(choose = false) {
         // Switching rooms drops this phone's copy of the old room entirely.
         await dbClear('messages');
         await dbClear('outbox');
+        state.memberPhotos = {};
         if (state.config) await saveConfig(state.config.botToken, state.config.workerUrl, String(g.chatId || ''), state.config.personalToken);
         state.messages = [];
         closeSheet();
