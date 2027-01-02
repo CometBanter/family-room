@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v24';
+const APP_BUILD = 'v25';
 let buildReported = false;
 
 function workerBase() {
@@ -366,6 +366,31 @@ function parseMediaEnvelope(text) {
  * Upload photos, videos, multi-part videos, voice notes, documents.
  * payload.message is the local message object (it carries the file blobs).
  */
+// Telegram takes at most 50 MB per file from a bot, so a big video goes up in
+// pieces that the app plays back to back. 19 MB keeps every piece well inside
+// the limit after encryption adds its small overhead.
+const MEDIA_CHUNK = 19 * 1024 * 1024;
+
+function splitVideoParts(file) {
+  if (!file || file.size <= MEDIA_CHUNK) {
+    return [{ blob: file, fileName: file.name, duration: 0, objectUrl: URL.createObjectURL(file) }];
+  }
+  const count = Math.ceil(file.size / MEDIA_CHUNK);
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const start = i * MEDIA_CHUNK;
+    const slice = file.slice(start, Math.min(file.size, start + MEDIA_CHUNK));
+    out.push({
+      blob: slice,
+      fileName: `${file.name || 'video.mp4'}.part${i + 1}`,
+      duration: 0,
+      partIndex: i,
+      objectUrl: i === 0 ? URL.createObjectURL(file) : null
+    });
+  }
+  return out;
+}
+
 async function sendMedia(payload, onProgress = () => {}) {
   const msg = payload.message || {};
   const chatId = await ensureChatId();
@@ -377,7 +402,7 @@ async function sendMedia(payload, onProgress = () => {}) {
   // Telegram keeps bytes it cannot open and never sees the file's name or type.
   const sealAll = async (list, metaOf) => {
     const out = [];
-    for (const item of list) out.push(await sealMediaBlob(item.blob, metaOf(item)));
+    for (let i = 0; i < list.length; i++) out.push(await sealMediaBlob(list[i].blob, metaOf(list[i], i)));
     return out.every(Boolean) ? out : null;
   };
 
@@ -441,7 +466,16 @@ async function sendMedia(payload, onProgress = () => {}) {
     const parts = (msg.parts || []).filter((p) => p.blob);
     if (!parts.length) throw new Error(t('uploadFailed'));
     onProgress(12);
-    const sealed = await sealAll(parts, (p) => ({ t: 'video', m: p.blob.type || 'video/mp4', n: p.fileName || 'video.mp4', d: p.duration || null, cap: captionPlain }));
+    const sealed = await sealAll(parts, (p, i) => ({
+      t: 'video',
+      m: (p.blob && p.blob.type) || 'video/mp4',
+      n: p.fileName || 'video.mp4',
+      d: p.duration || null,
+      cap: captionPlain,
+      g: msg.id || null,
+      p: i,
+      c: parts.length
+    }));
     if (sealed) {
       const sent = await sendSealedAlbum(sealed, 'video');
       onProgress(100);
@@ -804,6 +838,8 @@ async function decryptSealedMedia(entries) {
       if (m.n) e.fileName = m.n;
       if (m.t) e.type = m.t;
       if (m.d) e.duration = m.d;
+      if (m.g) e.mediaGroup = m.g;
+      if (typeof m.p === 'number') e.partIndex = m.p;
       e.text = m.cap || '';
     } catch {
       e.locked = true;
@@ -4247,12 +4283,7 @@ function handlePickedFiles(fileList) {
   );
 
   if (videoFiles.length > 0) {
-    const parts = videoFiles.slice(0, 10).map((vf) => ({
-      blob: vf,
-      fileName: vf.name,
-      objectUrl: URL.createObjectURL(vf),
-      duration: 0
-    }));
+    const parts = videoFiles.slice(0, 4).flatMap((vf) => splitVideoParts(vf));
     enqueueAndSend({
       type: 'video',
       caption: videoFiles.length === 1 ? vf_caption(videoFiles[0]) : `${videoFiles.length} videos`,
