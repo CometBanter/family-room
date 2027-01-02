@@ -202,6 +202,7 @@
     <button class="back" data-go="home"><svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
     <h2>Rooms</h2>
     <p class="hint">Each room is sealed. A bot in one room never sees another.</p>
+    <button class="btn" id="refreshRooms" style="margin:0 0 12px">Refresh rooms</button>
     <div class="list" id="roomList"></div>
     <div class="card" style="margin-top:12px">
       <b style="font-size:14px">Add a room</b>
@@ -388,6 +389,34 @@
       });
       panel.appendChild(line);
     });
+    const tokBtn = document.createElement('button');
+    tokBtn.className = 'btn';
+    tokBtn.style.marginTop = '10px';
+    tokBtn.textContent = m.hasToken ? 'Show bot token' : 'No token saved';
+    if (!m.hasToken) tokBtn.disabled = true;
+    tokBtn.addEventListener('click', async () => {
+      tokBtn.disabled = true;
+      try {
+        const r = await api('/admin/member-token', { memberId: m.id });
+        const box = el('div', 'code');
+        box.textContent = r.token;
+        tokBtn.after(box);
+        tokBtn.textContent = 'Token shown';
+        box.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(r.token);
+            toast('Token copied');
+          } catch {
+            toast('Select the text and copy it');
+          }
+        });
+      } catch (e) {
+        toast(e.message === 'no_token' ? 'No token saved for this member' : 'Could not read it: ' + e.message);
+        tokBtn.disabled = false;
+      }
+    });
+    panel.appendChild(tokBtn);
+
     const save = document.createElement('button');
     save.className = 'btn';
     save.style.marginTop = '10px';
@@ -405,6 +434,16 @@
     });
     panel.appendChild(save);
     row.after(panel);
+  }
+
+  async function refreshNow() {
+    haptic(6);
+    try {
+      applyState(await api('/admin/state'));
+      toast('Refreshed');
+    } catch (e) {
+      toast('Could not refresh: ' + e.message);
+    }
   }
 
   function renderRooms() {
@@ -569,6 +608,9 @@
       applyState(PREVIEW);
     }
   }
+
+  const rr = $('refreshRooms');
+  if (rr) rr.addEventListener('click', refreshNow);
 
   window.__applyState = applyState;
   renderDetected();
