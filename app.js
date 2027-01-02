@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v10';
+const APP_BUILD = 'v13';
 let buildReported = false;
 
 function workerBase() {
@@ -872,6 +872,7 @@ const I18N = {
     waitingToSend: 'Waiting for connection',
     uploadingPct: 'Uploading {p}%',
     uploadFailed: 'Failed to send · Tap Retry',
+    notRegistered: 'This bot is not registered in this room. Ask the admin to add it with /add, then sign in again.',
     relayOn: 'This phone relays through the family server (Telegram is blocked on its network). Messages still post as you.',
     attachTitle: 'Share to Family Room',
     attachPhotos: 'Photo grid',
@@ -1041,6 +1042,7 @@ const I18N = {
     waitingToSend: 'بانتظار الاتصال',
     uploadingPct: 'جارٍ الرفع {p}%',
     uploadFailed: 'فشل الإرسال · اضغط إعادة المحاولة',
+    notRegistered: 'هذا البوت غير مسجّل في هذه الغرفة. اطلب من المدير إضافته بالأمر /add ثم سجّل الدخول من جديد.',
     relayOn: 'هذا الجهاز يرسل عبر خادم العائلة لأن تيليجرام محجوب على شبكته. رسائلك تصل باسمك.',
     attachTitle: 'مشاركة في غرفة العائلة',
     attachPhotos: 'شبكة صور',
@@ -1821,15 +1823,7 @@ async function init() {
 
   // Decide whether to show Setup Form, Waiting for Approval, or straight to Chats
   if (!state.config) {
-    let afterRoom = null;
-    try {
-      afterRoom = localStorage.getItem('fr_after_room');
-      if (afterRoom) localStorage.removeItem('fr_after_room');
-    } catch {
-      afterRoom = null;
-    }
-    showSetupScreen(afterRoom || state.prefs.roomId ? 'form' : 'choice');
-    if (afterRoom) showSnackbar('Room created. Sign in with your own bot token.');
+    showSetupScreen('form');
   } else if (state.prefs.approvalStatus === 'pending') {
     showSetupScreen('approval');
     startApprovalWatch();
@@ -2121,10 +2115,6 @@ function showSetupScreen(mode = 'form') {
   formView.classList.remove('hidden');
   if (choice) choice.classList.add('hidden');
   if (form) form.classList.remove('hidden');
-  const subForm = document.getElementById('setup-subtitle');
-  if (subForm) subForm.textContent = 'Paste your bot token. We find your account and put you straight into the room.';
-  const tForm = document.getElementById('setup-title');
-  if (tForm) tForm.textContent = t('setupTitle');
 
   // Pre-fill existing fields when editing
   const nameInput = document.getElementById('setup-name');
@@ -2243,7 +2233,7 @@ async function pollApprovalOnce(manual) {
       stopApprovalWatch();
       state.prefs.approvalStatus = 'none';
       await savePrefs();
-      showSnackbar(t('declinedToast'));
+      showSnackbar(t('notRegistered'));
       showSetupScreen('form');
       return;
     }
@@ -2480,31 +2470,6 @@ function bindGlobalEvents() {
     state.prefs.approvalStatus = 'pending';
 
     await saveConfig('', effectiveWorker, null, tokenInput.value);
-    // A room on the shared service is found from the bot token itself, so the
-    // member never has to know the room id or the service URL.
-    state.prefs.roomId = null;
-    let resolvedWorker = effectiveWorker;
-    for (const base of [effectiveWorker, ROOMS_URL]) {
-      try {
-        const lr = await fetch(`${base.replace(/\/+$/, '')}/rooms/lookup`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ token: tokenInput.value.trim() })
-        });
-        const ld = await lr.json().catch(() => null);
-        if (ld && ld.ok && ld.roomId) {
-          state.prefs.roomId = ld.roomId;
-          resolvedWorker = ld.workerUrl || base;
-          break;
-        }
-      } catch {
-        // not a rooms service, or offline: try the next one
-      }
-    }
-    if (resolvedWorker !== effectiveWorker) {
-      await saveConfig('', resolvedWorker, null, tokenInput.value);
-      if (workerInput) workerInput.value = resolvedWorker;
-    }
     await savePrefs();
     await savePrefs();
     await ensureDeviceIdentity();
@@ -2524,6 +2489,14 @@ function bindGlobalEvents() {
     }
 
     // Their own bot in the family group is proof enough: straight in.
+    if (joinResult && joinResult.status === 'declined') {
+      // The admin bot answers by itself: not registered means not in.
+      state.prefs.approvalStatus = 'none';
+      await savePrefs();
+      showSnackbar(t('notRegistered'));
+      showSetupScreen('form');
+      return;
+    }
     if (joinResult && joinResult.status === 'approved') {
       const member = (joinResult && joinResult.member) || null;
       if (member && member.name) state.prefs.profileName = member.name;
@@ -4819,7 +4792,7 @@ async function renderSettings() {
       state.setupAvatarDataUrl = null;
       await dbClear('config');
       await savePrefs();
-      showSetupScreen('choice');
+      showSetupScreen('form');
     }, true);
   });
 
