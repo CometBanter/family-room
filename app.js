@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v41';
+const APP_BUILD = 'v42';
 let buildReported = false;
 
 function workerBase() {
@@ -5240,6 +5240,49 @@ function openFilePreviewSheet(item) {
     );
     headerRow.append(badge, info);
     body.appendChild(headerRow);
+
+    // Preview the document itself, not just its name. PDFs and images render in
+    // the sheet; anything else falls back to the download button below. The
+    // bytes load on open, never before.
+    const canPreview = ext === 'pdf' || ['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'txt'].includes(ext) ||
+      String(f.mime || '').startsWith('image/');
+    if (canPreview && !(f.parts && f.parts.length > 1)) {
+      const frame = el('div', 'doc-preview');
+      frame.style.cssText =
+        'margin:10px 0 14px;border-radius:16px;overflow:hidden;background:rgba(255,255,255,0.04);min-height:180px;display:flex;align-items:center;justify-content:center;';
+      frame.appendChild(el('span', 'm3-field-hint', 'Loading preview…'));
+      body.appendChild(frame);
+      (async () => {
+        try {
+          let url = f.objectUrl;
+          if (!url && f.fileId) url = await ensureSealed(f.fileId);
+          if (!url) throw new Error('no file');
+          f.objectUrl = url;
+          frame.innerHTML = '';
+          if (ext === 'pdf' || String(f.mime || '') === 'application/pdf') {
+            const obj = document.createElement('iframe');
+            obj.src = url;
+            obj.style.cssText = 'width:100%;height:60vh;border:0;background:#fff;';
+            obj.setAttribute('title', f.name || 'PDF');
+            frame.appendChild(obj);
+          } else if (String(f.mime || '').startsWith('image/') || ['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
+            const img = document.createElement('img');
+            img.src = url;
+            img.alt = f.name || 'image';
+            img.style.cssText = 'max-width:100%;max-height:60vh;display:block;';
+            frame.appendChild(img);
+          } else {
+            const pre = document.createElement('pre');
+            pre.style.cssText = 'max-height:50vh;overflow:auto;white-space:pre-wrap;font-size:12px;padding:12px;margin:0;';
+            pre.textContent = await (await fetch(url)).text();
+            frame.appendChild(pre);
+          }
+        } catch {
+          frame.innerHTML = '';
+          frame.appendChild(el('span', 'm3-field-hint', 'Preview not available. Use download.'));
+        }
+      })();
+    }
 
     const note = state.prefs.lang === 'ar' && f.noteAr ? f.noteAr : f.note;
     if (note) body.appendChild(el('p', 'm3-field-hint', note));
