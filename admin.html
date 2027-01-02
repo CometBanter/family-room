@@ -75,7 +75,7 @@
   .btn:active{transform:scale(.98);filter:brightness(.96)}
   .btn.ghost{background:transparent;color:var(--text);border:1px solid var(--line);box-shadow:none}
   .btn.danger{background:transparent;color:var(--danger);border:1px solid rgba(255,122,122,.3);box-shadow:none}
-  .btn[disabled]{opacity:.5;pointer-events:none}
+  .btn[disabled]{opacity:.45;filter:saturate(.35);pointer-events:none}
   .list{margin-top:12px;display:flex;flex-direction:column;gap:8px}
   .row{
     display:flex;align-items:center;gap:12px;padding:12px 14px;border-radius:16px;
@@ -319,7 +319,7 @@
   function renderHome() {
     const s = snapshot;
     $('roomName').textContent = (s.room && s.room.title) || 'No room yet';
-    $('encBadge').textContent = s.crypto.total ? 'Encrypted' : 'Plain';
+    $('encBadge').textContent = s.crypto.total ? 'Encrypted' : 'Not encrypted';
     $('memberCount').textContent = s.counts.members;
     $('roomCount').textContent = s.counts.rooms;
     $('msgCount').textContent = s.counts.messages;
@@ -334,9 +334,10 @@
       const row = document.createElement('div');
       row.className = 'row';
       const room = (m.rooms && m.rooms[0]) || 'No room';
+      const tagText = m.status === 'approved' ? (m.rooms && m.rooms.length > 1 ? m.rooms.length + ' rooms' : (snapshot.rooms.some((r) => r.main && r.title === room) ? 'Main' : room)) : m.status;
       row.innerHTML = '<div class="av">' + String(m.name || '?').slice(0, 1).toUpperCase() + '</div>' +
         '<div class="meta"><b>' + esc(m.name) + '</b><small>@' + esc(m.username || 'bot') + '</small></div>' +
-        '<span class="tag ' + (m.status === 'approved' ? 'ok' : 'bad') + '">' + esc(m.status === 'approved' ? room : m.status) + '</span>';
+        '<span class="tag ' + (m.status === 'approved' ? 'ok' : 'bad') + '">' + esc(tagText) + '</span>';
       host.appendChild(row);
     });
   }
