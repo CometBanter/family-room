@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v29';
+const APP_BUILD = 'v30';
 let buildReported = false;
 
 function workerBase() {
@@ -435,7 +435,15 @@ async function sendMedia(payload, onProgress = () => {}) {
     const items = (msg.media || []).filter((p) => p.blob);
     if (!items.length) throw new Error(t('uploadFailed'));
     onProgress(12);
-    const sealed = await sealAll(items, (it) => ({ t: 'photo', m: it.blob.type || 'image/jpeg', n: it.fileName || 'photo.jpg', cap: captionPlain }));
+    const sealed = await sealAll(items, (it, i) => ({
+      t: 'photo',
+      m: (it.blob && it.blob.type) || 'image/jpeg',
+      n: it.fileName || 'photo.jpg',
+      cap: captionPlain,
+      g: items.length > 1 ? msg.id || null : null,
+      p: i,
+      c: items.length
+    }));
     if (sealed) {
       const sent = await sendSealedAlbum(sealed, 'photo');
       onProgress(100);
