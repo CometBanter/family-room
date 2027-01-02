@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v22';
+const APP_BUILD = 'v23';
 let buildReported = false;
 
 function workerBase() {
@@ -906,9 +906,24 @@ function diaryToMessagesSync(entries) {
 
 function mergeMessages(cached, remote) {
   const seen = new Set(remote.map((m) => m.id));
-  // Keep local copies that the diary does not have yet, and drop any the worker
-  // has already mirrored back to us (that would show twice).
-  const extra = (cached || []).filter((m) => !seen.has(m.id) && !(m.mirrorId && seen.has(m.mirrorId)));
+  const norm = (v) => String(v == null ? '' : v).trim();
+  const wordsOf = (m) => norm(m.type === 'photos' || m.type === 'video' ? m.caption : m.text);
+  // Keep local copies the diary does not have yet, and drop any the worker has
+  // already given back to us. A message can come back under a different id (the
+  // phone's own copy vs the copy recorded from the group), so the same sender
+  // saying the same words within the same minute is one message, not two.
+  const extra = (cached || []).filter((m) => {
+    if (seen.has(m.id)) return false;
+    if (m.mirrorId && seen.has(m.mirrorId)) return false;
+    const twin = remote.find((r) => {
+      if (norm(r.senderId) !== norm(m.senderId)) return false;
+      if (Math.abs((r.timestamp || 0) - (m.timestamp || 0)) > 90000) return false;
+      const a = wordsOf(r);
+      const b = wordsOf(m);
+      return Boolean(a) && a === b;
+    });
+    return !twin;
+  });
   return [...remote, ...extra].sort((a, b) => a.timestamp - b.timestamp);
 }
 
@@ -2127,7 +2142,11 @@ async function init() {
   await ensureDeviceIdentity();
 
   // Load messages & outbox from IndexedDB, then refresh from the worker diary
-  const cachedMessages = await dbGetAll('messages');
+  // The cache is per room. Anything cached for another room (or before rooms
+  // were recorded) is dropped instead of being shown next to this room's chat.
+  const roomNow = activeGroupId();
+  const cachedMessages = (await dbGetAll('messages')).filter((m) => m && m.roomId === roomNow);
+  if (!cachedMessages.length) await dbClear('messages');
   state.outbox = (await dbGetAll('outbox')).sort((a, b) => a.timestamp - b.timestamp);
   state.messages = await loadMessages({ cachedMessages });
   state.messages.sort((a, b) => a.timestamp - b.timestamp);
@@ -3623,6 +3642,7 @@ async function enqueueAndSend(msg, options = {}) {
     id: msg.id || `msg_${Date.now()}_${Math.floor(Math.random() * 9999)}`,
     senderId: state.prefs.memberId,
     timestamp: Date.now(),
+    roomId: activeGroupId(),
     status: isOffline ? 'queued' : 'sending',
     simulateFail: Boolean(options.simulateFail || state.simulateNextFail)
   };
@@ -4049,6 +4069,9 @@ async function openGroupsSheet(choose = false) {
         state.prefs.activeGroup = g.id;
         if (g.chatId) state.config = { ...state.config, chatId: String(g.chatId) };
         await savePrefs();
+        // Switching rooms drops this phone's copy of the old room entirely.
+        await dbClear('messages');
+        await dbClear('outbox');
         if (state.config) await saveConfig(state.config.botToken, state.config.workerUrl, String(g.chatId || ''), state.config.personalToken);
         state.messages = [];
         closeSheet();
