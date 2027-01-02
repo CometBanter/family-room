@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v13';
+const APP_BUILD = 'v15';
 let buildReported = false;
 
 function workerBase() {
@@ -429,6 +429,9 @@ function fileUrl(fileId) {
 }
 
 function diaryToMessage(e) {
+  if (e && e.locked && !String(e.text || '').trim()) {
+    e = { ...e, text: '🔒 Locked message' };
+  }
   const base = {
     id: e.id,
     senderId: e.senderId,
@@ -489,7 +492,93 @@ function diaryToMessage(e) {
 }
 
 // Merge album parts (photos and multi-part videos) into single messages.
-function diaryToMessages(entries) {
+/* ---- diary encryption: the worker seals, only family phones open ---- */
+
+function b64uFromBuf(buf) {
+  const bytes = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function bufFromB64u(str) {
+  const norm = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(norm + '==='.slice((norm.length + 3) % 4));
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+async function generateDiaryKeypair() {
+  const kp = await crypto.subtle.generateKey(
+    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true,
+    ['encrypt', 'decrypt']
+  );
+  const pub = await crypto.subtle.exportKey('jwk', kp.publicKey);
+  const priv = await crypto.subtle.exportKey('jwk', kp.privateKey);
+  return { pub, priv };
+}
+
+function diaryShareCode(privJwk) {
+  return 'FR1.' + b64uFromBuf(new TextEncoder().encode(JSON.stringify(privJwk)));
+}
+
+function diaryKeyFromShareCode(code) {
+  const clean = String(code || '').trim().replace(/\s+/g, '');
+  if (!clean.startsWith('FR1.')) throw new Error('bad_code');
+  const jwk = JSON.parse(new TextDecoder().decode(bufFromB64u(clean.slice(4))));
+  if (!jwk || jwk.kty !== 'RSA' || !jwk.d) throw new Error('bad_code');
+  return jwk;
+}
+
+let diaryKeyCache = null;
+
+async function diaryPrivateKey() {
+  if (diaryKeyCache) return diaryKeyCache;
+  const jwk = state.prefs && state.prefs.diaryKey;
+  if (!jwk) return null;
+  try {
+    diaryKeyCache = await crypto.subtle.importKey('jwk', jwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']);
+    return diaryKeyCache;
+  } catch {
+    return null;
+  }
+}
+
+// Unseal every encrypted entry in place. Anything we cannot open stays marked.
+async function decryptDiaryEntries(entries) {
+  const sealed = (entries || []).filter((e) => e && e.enc);
+  if (!sealed.length) return entries;
+  const key = await diaryPrivateKey();
+  if (!key) {
+    sealed.forEach((e) => {
+      e.locked = true;
+    });
+    return entries;
+  }
+  await Promise.all(
+    sealed.map(async (e) => {
+      try {
+        const raw = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, key, bufFromB64u(e.enc.key));
+        const aes = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bufFromB64u(e.enc.iv) }, aes, bufFromB64u(e.enc.ct));
+        e.text = new TextDecoder().decode(plain);
+        delete e.enc;
+      } catch {
+        e.locked = true;
+      }
+    })
+  );
+  return entries;
+}
+
+async function diaryToMessages(entries) {
+  await decryptDiaryEntries(entries);
+  return diaryToMessagesSync(entries);
+}
+
+function diaryToMessagesSync(entries) {
   const ordered = [...entries].sort((a, b) => a.ts - b.ts || (a.partIndex || 0) - (b.partIndex || 0));
   const out = [];  const albums = new Map();
   for (const e of ordered) {
@@ -600,7 +689,7 @@ async function loadMessages(options = {}) {
       state.config = { ...state.config, chatId: data.chatId };
       await saveConfig(state.config.botToken, state.config.workerUrl, data.chatId, state.config.personalToken);
     }
-    const remote = diaryToMessages(data.messages || []);
+    const remote = await diaryToMessages(data.messages || []);
     return mergeMessages(cached, remote);
   } catch {
     return cached;
@@ -1874,7 +1963,7 @@ async function refreshFromWorker() {
       state.config = { ...state.config, chatId: data.chatId };
       await saveConfig(state.config.botToken, state.config.workerUrl, data.chatId, state.config.personalToken);
     }
-    const remote = diaryToMessages(data.messages || []);
+    const remote = await diaryToMessages(data.messages || []);
     if (!remote.length) return;
     const next = mergeMessages(state.messages, remote);
     if (next.length === state.messages.length && next.every((m, i) => m.id === state.messages[i].id)) return;
@@ -3381,6 +3470,103 @@ async function processOutboxItem(entry) {
   }
 }
 
+async function updateDiaryEncryptionRow(sub, btn) {
+  const mine = await diaryPrivateKey();
+  let status = null;
+  try {
+    status = await workerFetch('/crypto/status');
+  } catch {
+    status = null;
+  }
+  if (mine && status && status.on) {
+    sub.textContent = 'On. This phone can read the room.';
+    if (btn) btn.textContent = 'Share key';
+  } else if (status && status.hasPub && !mine) {
+    sub.textContent = 'Encrypted. This phone needs the family key.';
+    if (btn) btn.textContent = 'Unlock';
+  } else if (status && !status.hasPub) {
+    sub.textContent = 'Off. Texts are stored readable on the worker.';
+    if (btn) btn.textContent = 'Turn on';
+  } else {
+    sub.textContent = 'Could not check right now.';
+  }
+}
+
+async function runDiaryEncryptionFlow(sub) {
+  const mine = await diaryPrivateKey();
+  let status = null;
+  try {
+    status = await workerFetch('/crypto/status');
+  } catch {
+    showSnackbar(t('joinFailed'));
+    return;
+  }
+
+  // Already the key holder: show the share code so other phones can unlock.
+  if (mine && status.on) {
+    const code = diaryShareCode(state.prefs.diaryKey);
+    window.prompt('Family key. Give it to your family privately; anyone with it can read the diary.', code);
+    return;
+  }
+
+  // Encrypted room, this phone has no key: ask for the share code.
+  if (status.hasPub && !mine) {
+    const code = window.prompt('Paste the family key the admin shared with you.');
+    if (!code) return;
+    try {
+      const jwk = diaryKeyFromShareCode(code);
+      await crypto.subtle.importKey('jwk', jwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']);
+      state.prefs.diaryKey = jwk;
+      diaryKeyCache = null;
+      await savePrefs();
+      showSnackbar('Diary unlocked on this phone.');
+      await refreshFromWorker();
+    } catch {
+      showSnackbar('That key did not work. Copy it again, all of it.');
+    }
+    return;
+  }
+
+  if (status.hasPub) {
+    showSnackbar('The diary is already encrypted. Unlock it with the family key.');
+    return;
+  }
+
+  // Fresh setup: this phone becomes the key holder.
+  const ok = await new Promise((resolve) => {
+    openConfirmSheet(
+      'Encrypt the diary?',
+      'This phone makes the family key and keeps it. Other phones need the key to read messages, and if it is lost the old texts cannot be recovered. You can share the key afterwards.',
+      'Turn on',
+      () => resolve(true),
+      true
+    );
+    setTimeout(() => resolve(false), 60000);
+  });
+  if (!ok) return;
+  try {
+    const kp = await generateDiaryKeypair();
+    await workerFetch('/crypto/pub', {
+      method: 'POST',
+      body: JSON.stringify({ jwk: { kty: kp.pub.kty, n: kp.pub.n, e: kp.pub.e, alg: kp.pub.alg } })
+    });
+    state.prefs.diaryKey = kp.priv;
+    diaryKeyCache = null;
+    await savePrefs();
+    const code = diaryShareCode(kp.priv);
+    const sent = await sendDiaryCodeToTelegram(code);
+    window.prompt(
+      sent
+        ? 'Encryption is on. Your unlock code was also sent to your Telegram DM with the bot, pin that message.'
+        : 'Encryption is on. This is the family key, keep it safe and share it privately:',
+      code
+    );
+    await refreshFromWorker();
+  } catch {
+    showSnackbar('Could not turn on encryption. Try again.');
+  }
+}
+
 function syncMessageStatus(msgId, status) {
   const msg = state.messages.find((m) => m.id === msgId);
   if (msg) msg.status = status;
@@ -4710,6 +4896,22 @@ async function renderSettings() {
     showSnackbar(t('credentialsSaved'));
   });
   g2.appendChild(saveCredBtn);
+
+  // Diary encryption: the worker can seal, only phones with the key can open.
+  const cryptRow = el('div', 'settings-row');
+  const cryptText = el('div', 'settings-row-text');
+  const cryptTitle = el('strong', '', 'Diary encryption');
+  const cryptSub = el('small', '', 'Checking…');
+  cryptText.append(cryptTitle, cryptSub);
+  const cryptBtn = el('button', 'm3-btn m3-btn-outlined ripple', 'Set up');
+  cryptBtn.type = 'button';
+  cryptBtn.addEventListener('click', async () => {
+    haptic(10);
+    await runDiaryEncryptionFlow(cryptSub);
+  });
+  cryptRow.append(cryptText, cryptBtn);
+  g2.appendChild(cryptRow);
+  updateDiaryEncryptionRow(cryptSub, cryptBtn).catch(() => {});
 
   g2.appendChild(el('div', 'settings-divider'));
 
