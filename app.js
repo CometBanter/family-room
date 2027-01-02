@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v23';
+const APP_BUILD = 'v24';
 let buildReported = false;
 
 function workerBase() {
@@ -2270,7 +2270,8 @@ async function refreshFromWorker() {
       if (!state.roomPrompted && ids.length > 1) {
         state.roomPrompted = true;
         setTimeout(() => {
-          if (state.prefs.approvalStatus === 'approved' && !document.getElementById('sheet-overlay').classList.contains('hidden')) return;
+          const overlay = document.getElementById('sheet-overlay');
+          if (overlay && !overlay.classList.contains('hidden')) return;
           openGroupsSheet(true);
         }, 500);
       }
@@ -4046,7 +4047,7 @@ function renderGroupChrome() {
   const g = activeGroup();
   if (title && g && g.title) title.textContent = g.title;
   const chev = document.getElementById('group-chevron');
-  if (chev) chev.classList.toggle('hidden', (state.groups || []).length < 1);
+  if (chev) chev.classList.toggle('hidden', (state.groups || []).length < 2);
 }
 
 // Groups are made in Telegram (a bot cannot create one), then /newgroup in it.
@@ -5424,6 +5425,29 @@ async function renderSettings() {
     showSnackbar(t('credentialsSaved'));
   });
   g2.appendChild(saveCredBtn);
+
+  // Room switcher: always reachable here, not only from the launch prompt, so a
+  // member whose bot lives in two rooms can move between them whenever.
+  const roomRow = el('div', 'settings-row');
+  const roomText = el('div', 'settings-row-text');
+  const roomSub = el('small', '', '');
+  roomText.append(el('strong', '', 'Room'), roomSub);
+  const roomBtn = el('button', 'm3-btn m3-btn-outlined ripple', 'Switch');
+  roomBtn.type = 'button';
+  const paintRoomRow = () => {
+    const g = activeGroup();
+    const n = (state.groups || []).length;
+    roomSub.textContent = g && g.title ? `${g.title}${n > 1 ? ` · ${n} rooms` : ''}` : 'Not loaded yet';
+    roomBtn.textContent = n > 1 ? 'Switch' : 'Rooms';
+  };
+  paintRoomRow();
+  roomBtn.addEventListener('click', () => {
+    haptic(10);
+    paintRoomRow();
+    openGroupsSheet((state.groups || []).length > 1);
+  });
+  roomRow.append(roomText, roomBtn);
+  g2.appendChild(roomRow);
 
   // Diary encryption: the worker can seal, only phones with the key can open.
   const cryptRow = el('div', 'settings-row');
