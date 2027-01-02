@@ -122,7 +122,7 @@
                 </p>
               </div>
 
-              <div class="m3-field">
+              <div class="m3-field" style="display:none" aria-hidden="true">
                 <label for="setup-name" class="m3-field-label" data-i18n="profileNameLabel">Your name</label>
                 <div class="m3-input-wrap">
                   <input
@@ -138,11 +138,6 @@
                 </div>
                 <p class="m3-field-error" id="setup-name-error" role="alert"></p>
               </div>
-            </div>
-
-            <div class="setup-member-pick hidden">
-              <span class="m3-field-label" data-i18n="whoAreYou">Link to family member</span>
-              <div id="setup-member-chips" class="member-chip-row" role="radiogroup" aria-label="Choose your family member profile"></div>
             </div>
 
             <button type="submit" class="m3-btn m3-btn-filled setup-submit ripple" id="setup-submit">
@@ -417,6 +412,6 @@
     <!-- Snackbar / Toast Container -->
     <div id="snackbar" class="snackbar hidden" role="status" aria-live="polite"></div>
 
-    <script type="module" src="./app.js?v=35"></script>
+    <script type="module" src="./app.js?v=36"></script>
   </body>
 </html>
