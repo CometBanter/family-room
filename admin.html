@@ -161,7 +161,11 @@
         <span class="ico"><svg viewBox="0 0 24 24" fill="none"><rect x="4" y="5" width="16" height="14" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M8 10h8M8 14h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
         Rooms
       </button>
-      <button class="action wide" data-go="crypto">
+      <button class="action" data-go="tokens">
+        <span class="ico"><svg viewBox="0 0 24 24" fill="none"><path d="M7 12h10M12 7v10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" opacity="0"/><rect x="3.5" y="6.5" width="17" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M7.5 12h3M14 12h2.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+        Bot tokens
+      </button>
+      <button class="action" data-go="crypto">
         <span class="ico"><svg viewBox="0 0 24 24" fill="none"><rect x="5" y="10" width="14" height="9" rx="2.5" stroke="currentColor" stroke-width="1.8"/><path d="M8.5 10V7.5a3.5 3.5 0 1 1 7 0V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
         Encryption
       </button>
@@ -208,6 +212,14 @@
       <b style="font-size:14px">Add a room</b>
       <p class="hint" style="margin:6px 0 0">Make a group in Telegram, add the bots you want in it, then send <b>/newgroup</b> inside that group. It shows up here.</p>
     </div>
+  </section>
+
+  <!-- BOT TOKENS -->
+  <section class="screen hidden" id="s-tokens">
+    <button class="back" data-go="home"><svg viewBox="0 0 24 24" fill="none"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>Back</button>
+    <h2>Bot tokens</h2>
+    <p class="hint">Each member's bot token. Tap one to reveal it, tap again to copy. Keep this screen to yourself: anyone with a token can post as that bot.</p>
+    <div class="list" id="tokenList"></div>
   </section>
 
   <!-- ENCRYPTION -->
@@ -294,13 +306,14 @@
 
   function go(name) {
     haptic();
-    ['home', 'add', 'members', 'rooms', 'crypto'].forEach((s) => $('s-' + s).classList.toggle('hidden', s !== name));
+    ['home', 'add', 'members', 'rooms', 'crypto', 'tokens'].forEach((s) => $('s-' + s).classList.toggle('hidden', s !== name));
     const titles = {
       home: ['Family Room', 'Admin'],
       add: ['Add members', 'Bulk register'],
       members: ['Members', (snapshot ? snapshot.counts.members : 0) + ' registered'],
       rooms: ['Rooms', (snapshot ? snapshot.counts.rooms : 0) + ' sealed'],
-      crypto: ['Encryption', 'Room wide']
+      crypto: ['Encryption', 'Room wide'],
+      tokens: ['Bot tokens', (snapshot ? snapshot.counts.members : 0) + ' members']
     };
     $('title').textContent = titles[name][0];
     $('subtitle').textContent = titles[name][1];
@@ -315,6 +328,7 @@
     renderRooms();
     renderCrypto();
     renderPicker();
+    renderTokens();
   }
 
   function renderHome() {
@@ -457,6 +471,51 @@
       row.innerHTML = '<div class="av">' + String(r.title || 'R').slice(0, 1).toUpperCase() + '</div>' +
         '<div class="meta"><b>' + esc(r.title) + '</b><small>' + r.members + ' members</small></div>' +
         '<span class="tag ' + (r.main ? 'ok' : '') + '">' + (r.main ? 'Main' : 'Side') + '</span>';
+      host.appendChild(row);
+    });
+  }
+
+  async function renderTokens() {
+    const host = $('tokenList');
+    if (!host) return;
+    host.innerHTML = '';
+    let rows = [];
+    try {
+      const r = await api('/admin/tokens');
+      rows = r.tokens || [];
+    } catch (e) {
+      host.appendChild(el('p', 'hint', 'Could not load tokens: ' + e.message));
+      return;
+    }
+    if (!rows.length) {
+      host.appendChild(el('p', 'hint', 'No members yet.'));
+      return;
+    }
+    rows.forEach((t) => {
+      const row = el('div', 'row');
+      const shown = t.token ? t.token.slice(0, 10) + '…' + t.token.slice(-4) : 'not saved';
+      row.innerHTML = '<div class="av">' + esc(String(t.name || '?').slice(0, 1).toUpperCase()) + '</div>' +
+        '<div class="meta"><b>' + esc(t.name) + '</b><small class="mono">' + esc(shown) + '</small></div>' +
+        '<span class="tag ' + (t.token ? 'ok' : 'bad') + '">' + (t.token ? 'Reveal' : 'Missing') + '</span>';
+      if (t.token) {
+        let open = false;
+        row.addEventListener('click', async () => {
+          haptic(6);
+          open = !open;
+          const small = row.querySelector('small');
+          const tag = row.querySelector('.tag');
+          small.textContent = open ? t.token : shown;
+          tag.textContent = open ? 'Copy' : 'Reveal';
+          if (open) {
+            try {
+              await navigator.clipboard.writeText(t.token);
+              toast('Token copied');
+            } catch {
+              toast('Select the token and copy it');
+            }
+          }
+        });
+      }
       host.appendChild(row);
     });
   }
