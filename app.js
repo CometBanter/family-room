@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v36';
+const APP_BUILD = 'v37';
 let buildReported = false;
 
 function workerBase() {
@@ -5514,35 +5514,6 @@ async function renderSettings() {
   const g1 = el('div', 'settings-group');
   g1.appendChild(el('h3', 'settings-group-title', t('settingsIdentity')));
 
-  // Which member in the room is you
-  const memberField = el('div', 'm3-field');
-  memberField.append(
-    el('strong', 'm3-field-label', t('memberPickerTitle')),
-    el('small', 'm3-field-hint', t('memberPickerSub'))
-  );
-  const memberChips = el('div', 'member-chip-row');
-  if (FAMILY_MEMBERS.length === 0) {
-    memberChips.appendChild(el('small', 'm3-field-hint', t('noMembersYet')));
-  }
-  FAMILY_MEMBERS.forEach((m) => {
-    const chip = el('button', `member-chip ripple ${state.prefs.memberId === m.id ? 'selected' : ''}`);
-    chip.type = 'button';
-    const dot = el('span', 'member-dot-avatar');
-    applyAvatarToCircle(dot, m);
-    chip.append(dot, el('span', '', memberName(m)));
-    chip.addEventListener('click', async () => {
-      haptic(8);
-      state.prefs.memberId = m.id;
-      await savePrefs();
-      renderDesktopRail();
-      renderChats(false);
-      renderMemories();
-      renderSettings();
-    });
-    memberChips.appendChild(chip);
-  });
-  memberField.appendChild(memberChips);
-  g1.appendChild(memberField);
 
   g1.appendChild(el('div', 'settings-divider'));
 
