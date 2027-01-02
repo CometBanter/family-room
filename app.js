@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v21';
+const APP_BUILD = 'v22';
 let buildReported = false;
 
 function workerBase() {
@@ -2200,6 +2200,27 @@ function startMessagePolling() {
   });
 }
 
+// Signing in as someone else on this phone must not leave the last person's
+// room on screen: the messages live in IndexedDB and in memory, not only on the
+// server, so clearing the server answer is not enough.
+async function wipeLocalSession() {
+  try {
+    state.messages = [];
+    state.gallery = [];
+    state.outbox = [];
+    state.groups = [];
+    state.prefs.activeGroup = null;
+    state.roomPrompted = false;
+    await savePrefs();
+    await dbClear('messages');
+    await dbClear('outbox');
+  } catch {
+    // best effort: the screen is cleared below either way
+  }
+  renderChats(false);
+  if (state.activeTab === 'memories') renderMemories();
+}
+
 async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
   try {
@@ -2237,8 +2258,13 @@ async function refreshFromWorker() {
     if (data.memberId && state.prefs.memberId !== data.memberId) {
       // The worker knows which member this device belongs to. Speak as that
       // member so your own messages are yours, not a lookalike second person.
+      const previous = state.prefs.memberId || '';
       state.prefs.memberId = data.memberId;
       await savePrefs();
+      // A different member means a different room. Anything still on this phone
+      // from the previous member (messages, gallery, queued sends) must go, or
+      // the next person to sign in can read the last person's chat.
+      if (previous) await wipeLocalSession();
     }
     if (!buildReported) {
       buildReported = true;
