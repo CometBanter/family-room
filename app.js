@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v31';
+const APP_BUILD = 'v32';
 let buildReported = false;
 
 function workerBase() {
@@ -5316,15 +5316,40 @@ function renderLightbox() {
     document.getElementById('lightbox-sender').textContent = memberName(sender);
     document.getElementById('lightbox-timestamp').textContent = formatExactDateTime(item.timestamp);
 
-    if (item.objectUrl) {
+    // A chunked video is a list of pieces: play the current one and move to the
+    // next when it ends, instead of pointing the player at a single URL.
+    const partUrl = (part && part.objectUrl) || item.objectUrl || null;
+    if (partUrl) {
       const v = document.createElement('video');
       v.className = 'lightbox-real-media';
-      v.src = item.objectUrl;
+      v.src = partUrl;
       v.controls = true;
       v.autoplay = true;
       v.playsInline = true;
+      v.addEventListener('ended', () => {
+        const lb2 = state.lightboxState;
+        if (!lb2 || lb2.mode !== 'video') return;
+        if (lb2.partIndex < lb2.parts.length - 1) {
+          lb2.partIndex += 1;
+          lb2.partElapsed = 0;
+          renderLightbox();
+        } else {
+          lb2.playing = false;
+        }
+      });
+      v.addEventListener('error', () => {
+        const code = v.error ? v.error.code : 'unknown';
+        reportToWorker('/client-error', {
+          code: 'video_play_error',
+          error: 'video element error ' + code + ' parts=' + lb.parts.length + ' index=' + lb.partIndex
+        }).catch(() => {});
+      });
       stage.appendChild(v);
-      bottom.appendChild(el('p', 'lightbox-caption', item.caption || ''));
+      if (lb.parts.length > 1) {
+        bottom.appendChild(el('p', 'lightbox-caption', `${t('partLabel')} ${lb.partIndex + 1}/${lb.parts.length}${item.caption ? ' · ' + item.caption : ''}`));
+      } else {
+        bottom.appendChild(el('p', 'lightbox-caption', item.caption || ''));
+      }
       return;
     }
 
