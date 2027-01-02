@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v40';
+const APP_BUILD = 'v41';
 let buildReported = false;
 
 function workerBase() {
@@ -2461,16 +2461,17 @@ async function syncRoomsWithWorker() {
 }
 
 function startMessagePolling() {
-  if (state.pollTimer) clearInterval(state.pollTimer);
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
   syncRoomsWithWorker().then(() => refreshFromWorker()).catch(() => {});
-  state.pollTimer = setInterval(() => {
-    if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
-      refreshFromWorker();
-    }
-  }, 10000);
+  // No timer. Every read costs quota, so one session is one read: a new message
+  // wakes the app through push, which asks for one refresh, and coming back to
+  // the app after a minute does the same. Nothing polls in the background.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
-      refreshFromWorker();
+      if (Date.now() - (state.lastFetchAt || 0) > 60000) refreshFromWorker();
     }
   });
 }
@@ -2499,6 +2500,7 @@ async function wipeLocalSession() {
 
 async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
+  state.lastFetchAt = Date.now();
   try {
     const data = await workerFetch(`/history?limit=200&group=${encodeURIComponent(activeGroupId())}`);
     if (data.crypto) {

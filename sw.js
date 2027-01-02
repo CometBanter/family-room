@@ -1,6 +1,6 @@
 /* Family Room Service Worker — Offline Caching & App Shell */
-const SHELL_CACHE = 'family-room-shell-v19';
-const RUNTIME_CACHE = 'family-room-runtime-v19';
+const SHELL_CACHE = 'family-room-shell-v20';
+const RUNTIME_CACHE = 'family-room-runtime-v20';
 
 const PRECACHE_URLS = [
   './',
@@ -143,13 +143,19 @@ self.addEventListener('push', (event) => {
   const title = payload.sender ? String(payload.sender) : payload.title || 'Family Room';
   const body = payload.body || 'New message';
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      icon: './pwa-192x192.png',
-      badge: './pwa-192x192.png',
-      tag: payload.tag || 'family-room',
-      data: { url: payload.url || './' }
-    })
+    (async () => {
+      await self.registration.showNotification(title, {
+        body,
+        icon: './pwa-192x192.png',
+        badge: './pwa-192x192.png',
+        tag: payload.tag || 'family-room',
+        data: { url: payload.url || './' }
+      });
+      // A push is the only thing that should trigger a read: tell any open copy
+      // of the app to refresh once instead of it polling on a timer.
+      const open = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      open.forEach((client) => client.postMessage({ type: 'NEW_MESSAGE' }));
+    })()
   );
 });
 
