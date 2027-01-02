@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v38';
+const APP_BUILD = 'v39';
 let buildReported = false;
 
 function workerBase() {
@@ -2708,8 +2708,8 @@ function showSetupScreen(mode = 'form') {
 
   if (mode === 'approval') {
     hideAll();
-    formView.classList.remove('hidden');
-    approvalView.classList.remove('hidden');
+    if (formView) formView.classList.remove('hidden');
+    if (approvalView) approvalView.classList.remove('hidden');
     if (choice) choice.classList.add('hidden');
     if (form) form.classList.add('hidden');
     updateApprovalView();
@@ -2721,7 +2721,7 @@ function showSetupScreen(mode = 'form') {
 
   if (mode === 'choice') {
     hideAll();
-    formView.classList.remove('hidden');
+    if (formView) formView.classList.remove('hidden');
     if (choice) choice.classList.remove('hidden');
     if (form) form.classList.add('hidden');
     const t1 = document.getElementById('setup-title');
@@ -2733,7 +2733,7 @@ function showSetupScreen(mode = 'form') {
 
   if (mode === 'newroom') {
     hideAll();
-    newRoomView.classList.remove('hidden');
+    if (newRoomView) newRoomView.classList.remove('hidden');
     const err = document.getElementById('setup-admin-error');
     if (err) err.textContent = '';
     return;
@@ -2741,15 +2741,18 @@ function showSetupScreen(mode = 'form') {
 
   if (mode === 'guide') {
     hideAll();
-    guideView.classList.remove('hidden');
+    if (guideView) guideView.classList.remove('hidden');
     startGuideWatch();
     return;
   }
 
-  approvalView.classList.add('hidden');
-  newRoomView.classList.add('hidden');
-  guideView.classList.add('hidden');
-  formView.classList.remove('hidden');
+  // These views were removed from the markup when room creation moved to
+  // Telegram. Guard them: a missing node used to throw here and leave a fresh
+  // install stuck on the boot screen.
+  if (approvalView) approvalView.classList.add('hidden');
+  if (newRoomView) newRoomView.classList.add('hidden');
+  if (guideView) guideView.classList.add('hidden');
+  if (formView) formView.classList.remove('hidden');
   if (choice) choice.classList.add('hidden');
   if (form) form.classList.remove('hidden');
 
