@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v45';
+const APP_BUILD = 'v46';
 let buildReported = false;
 
 function workerBase() {
@@ -1251,11 +1251,39 @@ async function loadGallery(options = {}) {
  * Register this device for push notifications through the worker.
  */
 async function registerPush(config = {}) {
+  const fail = async (reason, extra = '') => {
+    reportToWorker('/client-error', { code: 'push_error', error: `${reason} ${extra}`.trim() }).catch(() => {});
+    showSnackbar(`Notifications: ${reason}`);
+    return { ok: false, subscribed: false, reason };
+  };
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    return { ok: false, subscribed: false, reason: 'unsupported' };
+    return fail('not supported in this browser');
   }
   try {
-    const reg = await navigator.serviceWorker.ready;
+    // Ask for permission FIRST. Waiting on the service worker before the prompt
+    // meant a slow or stuck registration swallowed the prompt entirely, which is
+    // exactly what happened on Android.
+    if (config.enabled) {
+      if (typeof Notification === 'undefined') return fail('no Notification API');
+      if (Notification.permission === 'default') {
+        try {
+          await Notification.requestPermission();
+        } catch (e) {
+          return fail('permission request threw', String(e && e.message));
+        }
+      }
+      if (Notification.permission !== 'granted') return fail(`permission ${Notification.permission}`);
+    }
+
+    // Now the worker, but never wait forever for it.
+    const withTimeout = (promise, ms) =>
+      Promise.race([promise, new Promise((res) => setTimeout(() => res(null), ms))]);
+    let reg = await withTimeout(navigator.serviceWorker.ready, 8000);
+    if (!reg) {
+      reg = (await navigator.serviceWorker.getRegistration()) || (await navigator.serviceWorker.register('./sw.js').catch(() => null));
+    }
+    if (!reg) return fail('service worker not ready');
+
     if (!config.enabled) {
       const existing = await reg.pushManager.getSubscription();
       if (existing) await existing.unsubscribe().catch(() => {});
@@ -1265,38 +1293,35 @@ async function registerPush(config = {}) {
       }).catch(() => {});
       return { ok: true, subscribed: false };
     }
-    if (typeof Notification === 'undefined') return { ok: false, subscribed: false, reason: 'unsupported' };
-    if (Notification.permission === 'default') {
-      try {
-        await Notification.requestPermission();
-      } catch {
-        // sandboxed iframe
-      }
-    }
-    if (Notification.permission !== 'granted') return { ok: false, subscribed: false, reason: 'denied' };
 
     const vapid = await workerFetch('/push/vapid').catch(() => null);
-    if (!vapid || !vapid.key) return { ok: false, subscribed: false, reason: 'no_push_key' };
+    if (!vapid || !vapid.key) return fail('server has no push key');
 
     let sub = await reg.pushManager.getSubscription();
     if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(vapid.key)
-      });
+      try {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapid.key)
+        });
+      } catch (e) {
+        return fail('subscribe failed', String(e && e.message));
+      }
     }
     const raw = sub.toJSON();
-    await workerFetch('/push/subscribe', {
+    const saved = await workerFetch('/push/subscribe', {
       method: 'POST',
       body: JSON.stringify({
         deviceId: state.prefs.deviceId,
         deviceKey: state.prefs.deviceKey,
         subscription: { endpoint: raw.endpoint, keys: raw.keys }
       })
-    });
+    }).catch((e) => ({ ok: false, error: String(e && e.message) }));
+    if (!saved || saved.ok === false) return fail('could not save the subscription', (saved && saved.error) || '');
+    showSnackbar('Notifications on');
     return { ok: true, subscribed: true };
   } catch (err) {
-    return { ok: false, subscribed: false, reason: err.message };
+    return fail('unexpected', String((err && err.message) || err));
   }
 }
 
