@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v19';
+const APP_BUILD = 'v20';
 let buildReported = false;
 
 function workerBase() {
@@ -2189,8 +2189,29 @@ async function refreshFromWorker() {
     }
     if (data.groups) {
       state.groups = data.groups;
-      if (!state.prefs.activeGroup && data.defaultGroup) state.prefs.activeGroup = data.defaultGroup;
+      const ids = data.groups.map((g) => g.id);
+      const preferred = data.defaultGroup || ids[0] || null;
+      // The room this phone was last in may not be one it can still see (the bot
+      // moved, or the admin pinned it elsewhere). Follow the worker instead of
+      // staying on a stale choice forever.
+      if (ids.length && (!state.prefs.activeGroup || !ids.includes(state.prefs.activeGroup))) {
+        state.prefs.activeGroup = preferred;
+        if (preferred) {
+          const g = data.groups.find((x) => x.id === preferred);
+          if (g && g.chatId) state.config = { ...state.config, chatId: String(g.chatId) };
+        }
+        await savePrefs();
+      }
       renderGroupChrome();
+      // A bot that lives in more than one room asks which room to use every time
+      // the app opens, so a shared bot never silently lands in the wrong place.
+      if (!state.roomPrompted && ids.length > 1) {
+        state.roomPrompted = true;
+        setTimeout(() => {
+          if (state.prefs.approvalStatus === 'approved' && !document.getElementById('sheet-overlay').classList.contains('hidden')) return;
+          openGroupsSheet(true);
+        }, 500);
+      }
     }
     if (data.memberId && state.prefs.memberId !== data.memberId) {
       // The worker knows which member this device belongs to. Speak as that
@@ -3961,10 +3982,14 @@ function renderGroupChrome() {
 }
 
 // Groups are made in Telegram (a bot cannot create one), then /newgroup in it.
-async function openGroupsSheet() {
+async function openGroupsSheet(choose = false) {
   haptic(8);
   const groups = state.groups || [];
-  openSheet('Groups', (body) => {
+  openSheet(choose ? 'Which room?' : 'Groups', (body) => {
+    if (choose) {
+      const lead = el('p', 'setup-subtitle', 'This bot is in more than one room. Pick the one you want to read and post in. Each room is separate.');
+      body.appendChild(lead);
+    }
     const list = el('div', 'settings-list');
     groups.forEach((g) => {
       const row = el('button', `settings-row ripple ${g.id === activeGroupId() ? 'is-selected' : ''}`);

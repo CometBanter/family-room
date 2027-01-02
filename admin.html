@@ -338,8 +338,68 @@
       row.innerHTML = '<div class="av">' + String(m.name || '?').slice(0, 1).toUpperCase() + '</div>' +
         '<div class="meta"><b>' + esc(m.name) + '</b><small>@' + esc(m.username || 'bot') + '</small></div>' +
         '<span class="tag ' + (m.status === 'approved' ? 'ok' : 'bad') + '">' + esc(tagText) + '</span>';
+      row.addEventListener('click', () => openRoomPicker(row, m));
       host.appendChild(row);
     });
+  }
+
+  // Which rooms this member's bot is allowed to show. The bot has to be in the
+  // room already; this only narrows it, so the admin decides who sees what.
+  function openRoomPicker(row, m) {
+    haptic(8);
+    const existing = row.nextElementSibling;
+    if (existing && existing.classList.contains('rooms-panel')) {
+      existing.remove();
+      return;
+    }
+    document.querySelectorAll('.rooms-panel').forEach((n) => n.remove());
+    const panel = document.createElement('div');
+    panel.className = 'card rooms-panel';
+    panel.style.margin = '4px 0 12px';
+    const available = (m.botRoomIds && m.botRoomIds.length) ? m.botRoomIds : (m.roomIds || []);
+    const titles = {};
+    (snapshot.rooms || []).forEach((r) => { titles[r.id] = r.title; });
+    panel.appendChild(el('b', '', 'Rooms for ' + (m.name || 'member')));
+    if (!available.length) {
+      panel.appendChild(el('p', 'hint', 'This bot is not in any room yet. Add it to a group in Telegram first.'));
+      row.after(panel);
+      return;
+    }
+    const chosen = new Set((m.filter && m.filter.length) ? m.filter : available);
+    available.forEach((id) => {
+      const line = document.createElement('div');
+      line.className = 'row';
+      const on = chosen.has(id);
+      line.innerHTML = '<div class="av">' + esc(String(titles[id] || id).slice(0, 1)) + '</div>' +
+        '<div class="meta"><b>' + esc(titles[id] || id) + '</b></div>' +
+        '<span class="tag ' + (on ? 'ok' : '') + '">' + (on ? 'On' : 'Off') + '</span>';
+      line.addEventListener('click', () => {
+        haptic(6);
+        if (chosen.has(id)) chosen.delete(id); else chosen.add(id);
+        const now = chosen.has(id);
+        const tag = line.querySelector('.tag');
+        tag.textContent = now ? 'On' : 'Off';
+        tag.className = 'tag ' + (now ? 'ok' : '');
+      });
+      panel.appendChild(line);
+    });
+    const save = document.createElement('button');
+    save.className = 'btn';
+    save.style.marginTop = '10px';
+    save.textContent = 'Save rooms';
+    save.addEventListener('click', async () => {
+      save.disabled = true;
+      try {
+        const r = await api('/admin/member-rooms', { memberId: m.id, rooms: [...chosen] });
+        applyState(r);
+        toast('Rooms updated for ' + (m.name || 'member'));
+      } catch (e) {
+        toast('Could not save: ' + e.message);
+        save.disabled = false;
+      }
+    });
+    panel.appendChild(save);
+    row.after(panel);
   }
 
   function renderRooms() {
@@ -391,6 +451,13 @@
       });
       host.appendChild(row);
     });
+  }
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
   }
 
   function esc(v) {
