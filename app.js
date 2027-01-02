@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v39';
+const APP_BUILD = 'v40';
 let buildReported = false;
 
 function workerBase() {
@@ -701,6 +701,12 @@ function fileUrl(fileId) {
   return `${apiBase()}/file/${encodeURIComponent(fileId)}?d=${d}&k=${k}`;
 }
 
+function mediaUrlOf(e) {
+  if (e && e.objectUrl) return e.objectUrl;
+  if (e && e.sealed) return null; // bytes arrive on tap
+  return e ? fileUrl(e.fileId) : null;
+}
+
 function diaryToMessage(e) {
   if (e && e.locked && (!String(e.text || '').trim() || String(e.text || '').startsWith('E2EM1.'))) {
     const mt = e.mediaEnv && e.mediaEnv.meta && e.mediaEnv.meta.t;
@@ -716,15 +722,17 @@ function diaryToMessage(e) {
     remoteId: e.id
   };
   if (e.type === 'photo') {
-    return { ...base, type: 'photos', caption: e.text || '', media: [{ objectUrl: e.objectUrl || fileUrl(e.fileId), label: '', art: 'oliveGarden', seed: 0 }] };
+    return { ...base, type: 'photos', caption: e.text || '', media: [{ objectUrl: mediaUrlOf(e), fileId: e.fileId, sealed: !!e.sealed, label: '', art: 'oliveGarden', seed: 0 }] };
   }
   if (e.type === 'video') {
     return {
       ...base,
       type: 'video',
       caption: e.text || '',
-      objectUrl: e.objectUrl || fileUrl(e.fileId),
-      parts: [{ title: e.text || t('videoLabel'), duration: e.duration || 0, objectUrl: e.objectUrl || fileUrl(e.fileId) }]
+      objectUrl: mediaUrlOf(e),
+      sealed: !!e.sealed,
+      fileId: e.fileId,
+      parts: [{ title: e.text || t('videoLabel'), duration: e.duration || 0, objectUrl: mediaUrlOf(e), fileId: e.fileId, sealed: !!e.sealed }]
     };
   }
   if (e.type === 'voice') {
@@ -734,7 +742,9 @@ function diaryToMessage(e) {
       duration: e.duration || 0,
       waveform: makeWave((e.fileId || '').length % 100, 28),
       transcript: '',
-      objectUrl: e.objectUrl || fileUrl(e.fileId)
+      objectUrl: mediaUrlOf(e),
+      fileId: e.fileId,
+      sealed: !!e.sealed
     };
   }
   if (e.type === 'document') {
@@ -746,7 +756,9 @@ function diaryToMessage(e) {
         ext: fileExtOf(e.fileName || '', e.mime || ''),
         size: e.fileSize || 0,
         mime: e.mime || 'application/octet-stream',
-        objectUrl: e.objectUrl || fileUrl(e.fileId),
+        objectUrl: mediaUrlOf(e),
+        fileId: e.fileId,
+        sealed: !!e.sealed,
         parts: e.chunkParts || null
       }
     };
@@ -867,8 +879,12 @@ async function diaryToMessages(entries) {
 }
 
 // Media sealed on the phone arrives as a document whose caption is the envelope.
-// Open the envelope, pull the bytes through the worker, and rebuild the real
-// file on this phone only.
+// The envelope is opened here, but the bytes are NOT pulled: a 151MB video used
+// to download and decrypt on every history load, which is what made boot and
+// room switching crawl. Metadata lands now; the file itself is fetched only
+// when someone taps it.
+const sealedByFileId = new Map();
+
 async function decryptSealedMedia(entries) {
   const list = (entries || []).filter(
     (e) => e && !e.mediaOpen && typeof e.text === 'string' && e.text.startsWith('E2EM1.')
@@ -885,36 +901,56 @@ async function decryptSealedMedia(entries) {
   for (const e of list) {
     const env = parseMediaEnvelope(e.text);
     if (!env) continue;
-    try {
-      const raw = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, key, bufFromB64u(env.key));
-      const aes = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
-      const res = await fetch(fileUrl(e.fileId));
-      if (!res.ok) throw new Error('file');
-      const ct = await res.arrayBuffer();
-      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bufFromB64u(env.iv) }, aes, ct);
-      const m = env.meta || {};
-      const plainBlob = new Blob([plain], { type: m.m || 'application/octet-stream' });
-      e.blob = plainBlob;
-      e.objectUrl = URL.createObjectURL(plainBlob);
-      e.mediaOpen = true;
-      e.mediaEnv = env;
-      if (m.m) e.mime = m.m;
-      if (m.n) e.fileName = m.n;
-      if (m.t) e.type = m.t;
-      if (m.d) e.duration = m.d;
-      if (m.g) e.mediaGroup = m.g;
-      if (typeof m.p === 'number') e.partIndex = m.p;
-      e.text = m.cap || '';
-    } catch (err) {
-      e.locked = true;
-      e.mediaEnv = env;
-      reportToWorker('/client-error', {
-        code: 'media_decrypt_error',
-        error: `${(err && err.name) || 'Error'}: ${(err && err.message) || ''} part=${env.meta && env.meta.p} size=${e.fileSize || 0}`
-      }).catch(() => {});
-    }
+    const m = env.meta || {};
+    e.sealed = true;
+    e.mediaEnv = env;
+    e.mediaOpen = false;
+    if (m.m) e.mime = m.m;
+    if (m.n) e.fileName = m.n;
+    if (m.t) e.type = m.t;
+    if (m.d) e.duration = m.d;
+    if (m.g) e.mediaGroup = m.g;
+    if (typeof m.p === 'number') e.partIndex = m.p;
+    e.text = m.cap || '';
+    if (e.fileId) sealedByFileId.set(String(e.fileId), e);
   }
   return entries;
+}
+
+// Fetch and open one sealed file, on demand. Repeat taps share one download.
+async function ensureSealed(fileId) {
+  if (!fileId) return null;
+  const e = sealedByFileId.get(String(fileId));
+  if (!e) return null;
+  if (e.objectUrl) return e.objectUrl;
+  if (e.loading) return e.loading;
+  e.loading = (async () => {
+    const key = await diaryPrivateKey();
+    if (!key || !e.mediaEnv) throw new Error('no key');
+    const env = e.mediaEnv;
+    const raw = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, key, bufFromB64u(env.key));
+    const aes = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
+    const res = await fetch(fileUrl(e.fileId));
+    if (!res.ok) throw new Error('file');
+    const ct = await res.arrayBuffer();
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bufFromB64u(env.iv) }, aes, ct);
+    const plainBlob = new Blob([plain], { type: (env.meta && env.meta.m) || 'application/octet-stream' });
+    e.blob = plainBlob;
+    e.objectUrl = URL.createObjectURL(plainBlob);
+    e.mediaOpen = true;
+    return e.objectUrl;
+  })();
+  try {
+    return await e.loading;
+  } catch (err) {
+    reportToWorker('/client-error', {
+      code: 'media_decrypt_error',
+      error: `${(err && err.name) || 'Error'}: ${(err && err.message) || ''} part=${(e.mediaEnv && e.mediaEnv.meta && e.mediaEnv.meta.p) || 0} size=${e.fileSize || 0}`
+    }).catch(() => {});
+    throw err;
+  } finally {
+    e.loading = null;
+  }
 }
 
 function diaryToMessagesSync(entries) {
@@ -998,7 +1034,7 @@ function diaryToMessagesSync(entries) {
     if (group.length < 2) continue;
     group.sort((a, b) => (a.partIndex || 0) - (b.partIndex || 0));
     const first = group[0];
-    first.chunkParts = group.map((g) => ({ objectUrl: g.objectUrl || fileUrl(g.fileId), name: g.fileName || 'part' }));
+    first.chunkParts = group.map((g) => ({ objectUrl: mediaUrlOf(g), fileId: g.fileId, sealed: !!g.sealed, name: g.fileName || 'part' }));
     first.fileName = String(first.fileName || 'file').replace(/\.part\d+$/i, '');
     group.slice(1).forEach((g) => drop.add(g.id));
   }
@@ -1021,7 +1057,7 @@ function diaryToMessagesSync(entries) {
         ...base,
         type: 'photos',
         caption: first.text || '',
-        media: item.parts.map((p, i) => ({ objectUrl: p.objectUrl || fileUrl(p.fileId), label: '', art: 'oliveGarden', seed: i }))
+        media: item.parts.map((p, i) => ({ objectUrl: mediaUrlOf(p), fileId: p.fileId, sealed: !!p.sealed, label: '', art: 'oliveGarden', seed: i }))
       };
     }
     // A sliced video is not a playable video on its own: most phone recordings
@@ -1029,6 +1065,7 @@ function diaryToMessagesSync(entries) {
     // and the player refuses it. Join the decrypted pieces back into one blob
     // and let the browser play that.
     const allDecrypted = item.parts.every((p) => p && p.blob);
+    const sealedParts = item.parts.filter((p) => p && p.sealed && !p.blob);
     if (allDecrypted && item.parts.length > 1) {
       const firstMime = String(item.parts[0].mime || '');
       const mime = firstMime.startsWith('video/') ? firstMime : 'video/mp4';
@@ -1046,7 +1083,9 @@ function diaryToMessagesSync(entries) {
     const parts = item.parts.map((p, i) => ({
       title: `${t('partLabel')} ${i + 1}`,
       duration: p.duration || 0,
-      objectUrl: p.objectUrl || (p.mediaEnv ? null : fileUrl(p.fileId))
+      objectUrl: mediaUrlOf(p),
+      fileId: p.fileId,
+      sealed: !!p.sealed
     }));
     return {
       ...base,
@@ -1054,6 +1093,8 @@ function diaryToMessagesSync(entries) {
       caption: first.text || '',
       objectUrl: parts[0].objectUrl,
       parts,
+      chunkCount: item.parts.length > 1 ? item.parts.length : undefined,
+      sealed: sealedParts.length > 0,
       albumId: item.album
     };
   });
@@ -3560,8 +3601,17 @@ function renderChats(autoScroll = false) {
         if (label) {
           tile.appendChild(el('span', 'photo-tile-label', label));
         }
-        tile.addEventListener('click', () => {
+        tile.addEventListener('click', async () => {
           haptic(8);
+          if (!photo.objectUrl && photo.fileId) {
+            try {
+              showSnackbar('Loading…');
+              photo.objectUrl = await ensureSealed(photo.fileId);
+            } catch {
+              showSnackbar('Could not open this photo.');
+              return;
+            }
+          }
           openGalleryLightboxFromMessage(msg, idx);
         });
         grid.appendChild(tile);
@@ -3741,8 +3791,16 @@ function buildVoicePlayer(item) {
   return wrap;
 }
 
-function startRealVoicePlayback(item, startProgress = 0) {
+async function startRealVoicePlayback(item, startProgress = 0) {
   stopRealVoiceAudio();
+  if (!item.objectUrl && item.fileId) {
+    try {
+      item.objectUrl = await ensureSealed(item.fileId);
+    } catch {
+      showSnackbar('Could not open this voice note.');
+      return;
+    }
+  }
   const audio = new Audio(item.objectUrl);
   state.voiceAudio = audio;
   const dur = Math.max(1, item.duration || 1);
@@ -5200,7 +5258,10 @@ function openFilePreviewSheet(item) {
           try {
             const blobs = [];
             for (const part of f.parts) {
-              const res = await fetch(part.objectUrl);
+              let partUrl = part.objectUrl;
+              if (!partUrl && part.fileId) partUrl = await ensureSealed(part.fileId);
+              if (!partUrl) throw new Error('part');
+              const res = await fetch(partUrl);
               if (!res.ok) throw new Error('part');
               blobs.push(await res.blob());
             }
@@ -5221,10 +5282,28 @@ function openFilePreviewSheet(item) {
           }
         });
       } else {
-        dlBtn.href = f.objectUrl;
+        if (f.objectUrl) {
+          dlBtn.href = f.objectUrl;
+        } else {
+          dlBtn.href = '#';
+        }
         dlBtn.download = f.name || 'file';
-        dlBtn.addEventListener('click', () => {
+        dlBtn.addEventListener('click', async (ev) => {
           haptic(10);
+          if (!f.objectUrl && f.fileId) {
+            ev.preventDefault();
+            dlBtn.textContent = 'Opening…';
+            try {
+              f.objectUrl = await ensureSealed(f.fileId);
+              dlBtn.href = f.objectUrl || '#';
+              dlBtn.textContent = t('downloadFile');
+              dlBtn.click();
+            } catch {
+              dlBtn.textContent = t('downloadFile');
+              showSnackbar('Could not open this file.');
+            }
+            return;
+          }
           showSnackbar(t('fileReadyToast'));
         });
       }
@@ -5274,9 +5353,37 @@ function navigateLightbox(delta) {
   renderLightbox();
 }
 
-function openVideoLightbox(item) {
+async function openVideoLightbox(item) {
   stopChainedVideo();
   const parts = item.parts || [{ title: item.caption || t('videoLabel'), duration: 12, art: 'sunsetSea', seed: 0 }];
+  // Sealed media is fetched and decrypted here, on the tap, never on load.
+  if (!item.objectUrl && (item.sealed || parts.some((p) => p && p.fileId && !p.objectUrl))) {
+    showSnackbar('Loading…');
+    try {
+      const ids = parts.map((p) => p && p.fileId).filter(Boolean);
+      if (ids.length > 1) {
+        const blobs = [];
+        for (const id of ids) {
+          const url = await ensureSealed(id);
+          if (!url) throw new Error('part');
+          const r = await fetch(url);
+          blobs.push(await r.blob());
+        }
+        const whole = new Blob(blobs, { type: 'video/mp4' });
+        item.objectUrl = URL.createObjectURL(whole);
+        item.parts = [{ title: t('videoLabel'), duration: 0, objectUrl: item.objectUrl }];
+      } else if (ids.length === 1) {
+        const url = await ensureSealed(ids[0]);
+        if (url) {
+          item.objectUrl = url;
+          item.parts = [{ ...parts[0], objectUrl: url }];
+        }
+      }
+    } catch {
+      showSnackbar('Could not open this video. Check the connection.');
+      return;
+    }
+  }
   state.lightboxState = {
     mode: 'video',
     item,
