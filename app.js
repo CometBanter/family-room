@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v20';
+const APP_BUILD = 'v21';
 let buildReported = false;
 
 function workerBase() {
@@ -2165,8 +2165,29 @@ async function init() {
 }
 
 // Keep the room fresh while the app is open (push covers the closed case).
+// The rooms a bot belongs to can change in Telegram after this phone signed in
+// (a new group, or the admin pinning the bot somewhere). Ask the worker again on
+// every launch so a device is never stuck on a room it no longer belongs to.
+let roomSyncDone = false;
+async function syncRoomsWithWorker() {
+  if (roomSyncDone) return;
+  roomSyncDone = true;
+  try {
+    const res = await requestJoinApproval({ name: state.prefs.profileName || '' });
+    if (res && res.status === 'approved' && Array.isArray(res.groups) && res.groups.length) {
+      if (!state.prefs.activeGroup || !res.groups.includes(state.prefs.activeGroup)) {
+        state.prefs.activeGroup = res.defaultGroup || res.groups[0];
+        await savePrefs();
+      }
+    }
+  } catch {
+    // offline: keep what we have
+  }
+}
+
 function startMessagePolling() {
   if (state.pollTimer) clearInterval(state.pollTimer);
+  syncRoomsWithWorker().then(() => refreshFromWorker()).catch(() => {});
   state.pollTimer = setInterval(() => {
     if (document.visibilityState === 'visible' && state.prefs.approvalStatus === 'approved') {
       refreshFromWorker();
