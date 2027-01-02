@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v32';
+const APP_BUILD = 'v33';
 let buildReported = false;
 
 function workerBase() {
@@ -1063,6 +1063,32 @@ function mergeMessages(cached, remote) {
 /**
  * Load message history for the family group chat from the worker diary.
  */
+// Blob URLs die when the page reloads, but the blobs themselves are still in
+// IndexedDB. Rebuild the URLs on load, or a video cached from a previous visit
+// points the player at a dead address and shows a broken frame.
+function rehydrateBlobUrls(list) {
+  for (const m of list || []) {
+    try {
+      if (m.type === 'photos' && Array.isArray(m.media)) {
+        m.media.forEach((p) => {
+          if (p && p.blob) p.objectUrl = URL.createObjectURL(p.blob);
+        });
+      }
+      if (m.type === 'video' && Array.isArray(m.parts)) {
+        m.parts.forEach((p) => {
+          if (p && p.blob) p.objectUrl = URL.createObjectURL(p.blob);
+        });
+        if (m.parts[0] && m.parts[0].objectUrl) m.objectUrl = m.parts[0].objectUrl;
+      }
+      if (m.type === 'voice' && m.blob) m.objectUrl = URL.createObjectURL(m.blob);
+      if (m.type === 'file' && m.file && m.file.blob) m.file.objectUrl = URL.createObjectURL(m.file.blob);
+    } catch {
+      // a missing blob just leaves the placeholder
+    }
+  }
+  return list;
+}
+
 async function loadMessages(options = {}) {
   const cached = options.cachedMessages || [];
   if (!state.config || state.prefs.approvalStatus !== 'approved') return cached;
@@ -2278,7 +2304,7 @@ async function init() {
   // The cache is per room. Anything cached for another room (or before rooms
   // were recorded) is dropped instead of being shown next to this room's chat.
   const roomNow = activeGroupId();
-  const cachedMessages = (await dbGetAll('messages')).filter((m) => m && m.roomId === roomNow);
+  const cachedMessages = rehydrateBlobUrls((await dbGetAll('messages')).filter((m) => m && m.roomId === roomNow));
   if (!cachedMessages.length) await dbClear('messages');
   state.outbox = (await dbGetAll('outbox')).sort((a, b) => a.timestamp - b.timestamp);
   state.messages = await loadMessages({ cachedMessages });
