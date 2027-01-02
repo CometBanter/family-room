@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v9';
+const APP_BUILD = 'v10';
 let buildReported = false;
 
 function workerBase() {
@@ -2095,6 +2095,8 @@ function showSetupScreen(mode = 'form') {
     if (form) form.classList.add('hidden');
     const t1 = document.getElementById('setup-title');
     if (t1) t1.textContent = 'Family Room';
+    const sub = document.getElementById('setup-subtitle');
+    if (sub) sub.textContent = 'A private family chat that runs on your own Telegram bots. Start a new room, or join one you belong to.';
     return;
   }
 
@@ -2119,6 +2121,10 @@ function showSetupScreen(mode = 'form') {
   formView.classList.remove('hidden');
   if (choice) choice.classList.add('hidden');
   if (form) form.classList.remove('hidden');
+  const subForm = document.getElementById('setup-subtitle');
+  if (subForm) subForm.textContent = 'Paste your bot token. We find your account and put you straight into the room.';
+  const tForm = document.getElementById('setup-title');
+  if (tForm) tForm.textContent = t('setupTitle');
 
   // Pre-fill existing fields when editing
   const nameInput = document.getElementById('setup-name');
