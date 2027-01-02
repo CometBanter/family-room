@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v42';
+const APP_BUILD = 'v43';
 let buildReported = false;
 
 function workerBase() {
@@ -5224,6 +5224,32 @@ function renderMemories() {
   }
 }
 
+// iOS standalone refuses to render a blob inside an iframe, so a document is
+// opened the way the phone understands: a temporary link to the decrypted bytes
+// that the browser's own viewer handles, valid only for this tap.
+function openTemporaryFileLink(url, name) {
+  if (!url) return false;
+  try {
+    const win = window.open(url, '_blank');
+    if (win) return true;
+  } catch {
+    // fall through to the anchor
+  }
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.download = name || 'file';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function openFilePreviewSheet(item) {
   const f = item.file || {};
   const ext = (f.ext || getFileExt(f.name)).toLowerCase();
@@ -5260,11 +5286,17 @@ function openFilePreviewSheet(item) {
           f.objectUrl = url;
           frame.innerHTML = '';
           if (ext === 'pdf' || String(f.mime || '') === 'application/pdf') {
-            const obj = document.createElement('iframe');
-            obj.src = url;
-            obj.style.cssText = 'width:100%;height:60vh;border:0;background:#fff;';
-            obj.setAttribute('title', f.name || 'PDF');
-            frame.appendChild(obj);
+            frame.style.minHeight = '0';
+            const openBtn = el('button', 'm3-btn m3-btn-filled ripple', 'Open preview');
+            openBtn.type = 'button';
+            openBtn.style.margin = '4px 0';
+            openBtn.addEventListener('click', () => {
+              haptic(8);
+              if (!openTemporaryFileLink(url, f.name || 'file.pdf')) {
+                showSnackbar('Could not open the preview. Try download.');
+              }
+            });
+            frame.appendChild(openBtn);
           } else if (String(f.mime || '').startsWith('image/') || ['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) {
             const img = document.createElement('img');
             img.src = url;
