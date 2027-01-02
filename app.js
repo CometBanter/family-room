@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v15';
+const APP_BUILD = 'v16';
 let buildReported = false;
 
 function workerBase() {
@@ -125,6 +125,7 @@ async function relayCall(method, payload, isForm = false) {
     for (const [k, v] of payload.entries()) fd.append(k, v);
     fd.append('token', token);
     fd.append('method', method);
+    fd.append('groupId', activeGroupId());
     let res;
     try {
       res = await fetch(`${apiBase()}/relay/file`, { method: 'POST', headers: relayHeaders(), body: fd });
@@ -139,7 +140,7 @@ async function relayCall(method, payload, isForm = false) {
   }
   const data = await workerFetch('/relay', {
     method: 'POST',
-    body: JSON.stringify({ token, method, params: payload })
+    body: JSON.stringify({ token, method, params: payload, groupId: activeGroupId() })
   });
   if (!data || !data.ok) throw new Error(`${method}: ${(data && data.error) || 'relay_failed'}`);
   return data.result;
@@ -245,7 +246,7 @@ async function mirrorToWorker(items) {
     const bot = await personalBot();
     const res = await workerFetch('/mirror', {
       method: 'POST',
-      body: JSON.stringify({ items, botId: bot ? bot.id : null, botUsername: bot ? bot.username : null })
+      body: JSON.stringify({ items, groupId: activeGroupId(), botId: bot ? bot.id : null, botUsername: bot ? bot.username : null })
     });
     return (res && res.ids) || [];
   } catch {
@@ -685,7 +686,7 @@ async function loadMessages(options = {}) {
   if (!state.config || state.prefs.approvalStatus !== 'approved') return cached;
   try {
     const data = await workerFetch('/history?limit=200');
-    if (data.chatId && state.config && state.config.chatId !== data.chatId) {
+    if (activeGroupId() === 'main' && data.chatId && state.config && state.config.chatId !== data.chatId) {
       state.config = { ...state.config, chatId: data.chatId };
       await saveConfig(state.config.botToken, state.config.workerUrl, data.chatId, state.config.personalToken);
     }
@@ -1947,7 +1948,12 @@ function startMessagePolling() {
 async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
   try {
-    const data = await workerFetch('/history?limit=200');
+    const data = await workerFetch(`/history?limit=200&group=${encodeURIComponent(activeGroupId())}`);
+    if (data.groups) {
+      state.groups = data.groups;
+      if (!state.prefs.activeGroup && data.defaultGroup) state.prefs.activeGroup = data.defaultGroup;
+      renderGroupChrome();
+    }
     if (data.memberId && state.prefs.memberId !== data.memberId) {
       // The worker knows which member this device belongs to. Speak as that
       // member so your own messages are yours, not a lookalike second person.
@@ -2650,6 +2656,13 @@ function bindGlobalEvents() {
       haptic([10, 20, 14]);
       await finishRoomCreation();
     });
+  }
+
+  // Tap the room name to switch groups or see how to add one.
+  const topTitles = document.querySelector('.top-bar-titles');
+  if (topTitles) {
+    topTitles.style.cursor = 'pointer';
+    topTitles.addEventListener('click', () => openGroupsSheet());
   }
 
   // Bottom Navigation tabs
@@ -3565,6 +3578,61 @@ async function runDiaryEncryptionFlow(sub) {
   } catch {
     showSnackbar('Could not turn on encryption. Try again.');
   }
+}
+
+function activeGroupId() {
+  return (state.prefs && state.prefs.activeGroup) || 'main';
+}
+
+function activeGroup() {
+  const list = state.groups || [];
+  return list.find((g) => g.id === activeGroupId()) || list[0] || null;
+}
+
+function renderGroupChrome() {
+  const title = document.getElementById('top-bar-title');
+  const g = activeGroup();
+  if (title && g && g.title) title.textContent = g.title;
+  const chev = document.getElementById('group-chevron');
+  if (chev) chev.classList.toggle('hidden', (state.groups || []).length < 1);
+}
+
+// Groups are made in Telegram (a bot cannot create one), then /newgroup in it.
+async function openGroupsSheet() {
+  haptic(8);
+  const groups = state.groups || [];
+  openSheet('Groups', (body) => {
+    const list = el('div', 'settings-list');
+    groups.forEach((g) => {
+      const row = el('button', `settings-row ripple ${g.id === activeGroupId() ? 'is-selected' : ''}`);
+      row.type = 'button';
+      const txt = el('div', 'settings-row-text');
+      txt.append(el('strong', '', g.title || 'Group'), el('small', '', g.id === activeGroupId() ? 'Current room' : 'Tap to switch'));
+      row.appendChild(txt);
+      row.addEventListener('click', async () => {
+        haptic(10);
+        state.prefs.activeGroup = g.id;
+        if (g.chatId) state.config = { ...state.config, chatId: String(g.chatId) };
+        await savePrefs();
+        if (state.config) await saveConfig(state.config.botToken, state.config.workerUrl, String(g.chatId || ''), state.config.personalToken);
+        state.messages = [];
+        closeSheet();
+        renderGroupChrome();
+        await refreshFromWorker();
+        renderChats(false);
+        showSnackbar(`${g.title || 'Group'} selected`);
+      });
+      list.appendChild(row);
+    });
+    body.appendChild(list);
+    const help = el(
+      'p',
+      'setup-subtitle',
+      'To add a group: make it in Telegram, add your bots to it, then send /newgroup inside that group. It shows up here.'
+    );
+    help.style.marginTop = '12px';
+    body.appendChild(help);
+  });
 }
 
 function syncMessageStatus(msgId, status) {

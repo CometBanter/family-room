@@ -1,6 +1,6 @@
 /* Family Room Service Worker — Offline Caching & App Shell */
-const SHELL_CACHE = 'family-room-shell-v15';
-const RUNTIME_CACHE = 'family-room-runtime-v15';
+const SHELL_CACHE = 'family-room-shell-v16';
+const RUNTIME_CACHE = 'family-room-runtime-v16';
 
 const PRECACHE_URLS = [
   './',
