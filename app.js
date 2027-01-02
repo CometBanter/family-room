@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v33';
+const APP_BUILD = 'v34';
 let buildReported = false;
 
 function workerBase() {
@@ -903,9 +903,13 @@ async function decryptSealedMedia(entries) {
       if (m.g) e.mediaGroup = m.g;
       if (typeof m.p === 'number') e.partIndex = m.p;
       e.text = m.cap || '';
-    } catch {
+    } catch (err) {
       e.locked = true;
       e.mediaEnv = env;
+      reportToWorker('/client-error', {
+        code: 'media_decrypt_error',
+        error: `${(err && err.name) || 'Error'}: ${(err && err.message) || ''} part=${env.meta && env.meta.p} size=${e.fileSize || 0}`
+      }).catch(() => {});
     }
   }
   return entries;
@@ -1024,7 +1028,7 @@ function diaryToMessagesSync(entries) {
     const parts = item.parts.map((p, i) => ({
       title: `${t('partLabel')} ${i + 1}`,
       duration: p.duration || 0,
-      objectUrl: p.objectUrl || fileUrl(p.fileId)
+      objectUrl: p.objectUrl || (p.mediaEnv ? null : fileUrl(p.fileId))
     }));
     return {
       ...base,
@@ -5367,7 +5371,7 @@ function renderLightbox() {
         const code = v.error ? v.error.code : 'unknown';
         reportToWorker('/client-error', {
           code: 'video_play_error',
-          error: 'video element error ' + code + ' parts=' + lb.parts.length + ' index=' + lb.partIndex
+          error: 'video element error ' + code + ' parts=' + lb.parts.length + ' index=' + lb.partIndex + ' src=' + String(partUrl).slice(0, 12)
         }).catch(() => {});
       });
       stage.appendChild(v);
