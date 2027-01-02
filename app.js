@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v25';
+const APP_BUILD = 'v26';
 let buildReported = false;
 
 function workerBase() {
@@ -584,6 +584,42 @@ async function sendMedia(payload, onProgress = () => {}) {
   if (msg.type === 'file') {
     const f = msg.file || {};
     if (!f.blob) throw new Error(t('uploadFailed'));
+    const fileParts = Array.isArray(msg.parts) && msg.parts.length > 1 ? msg.parts.filter((p) => p.blob) : [];
+    if (fileParts.length > 1) {
+      onProgress(15);
+      const sealedParts = await sealAll(fileParts, (p, i) => ({
+        t: 'document',
+        m: f.mime,
+        n: `${f.name}.part${i + 1}`,
+        cap: captionPlain,
+        g: msg.id || null,
+        p: i,
+        c: fileParts.length
+      }));
+      if (sealedParts) {
+        const sent = await sendSealedAlbum(sealedParts, 'file');
+        onProgress(100);
+        return { ok: true, remoteId: `doc_${Date.now()}`, deliveredAt: Date.now(), mirrors: sealedMirrors(sent, sealedParts.map((x) => x.envelope), 'file') };
+      }
+      const fdAll = new FormData();
+      fdAll.append('chat_id', chatId);
+      const items = fileParts.map((p, i) => ({ blob: p.blob, fileName: `${f.name}.part${i + 1}` }));
+      const sentPlain = await sendAlbum(chatId, 'document', items, caption);
+      onProgress(100);
+      return {
+        ok: true,
+        remoteId: `doc_${Date.now()}`,
+        deliveredAt: Date.now(),
+        mirrors: (sentPlain || []).map((m, i) => ({
+          type: 'document',
+          fileId: m && m.document ? m.document.file_id : null,
+          tgId: m && m.message_id,
+          fileName: `${f.name}.part${i + 1}`,
+          mime: f.mime,
+          text: i === 0 ? caption || '' : ''
+        }))
+      };
+    }
     const sealedFile = await sealMediaBlob(f.blob, { t: 'document', m: f.mime || f.blob.type || 'application/octet-stream', n: f.name || 'file', cap: captionPlain });
     if (sealedFile) {
       const fd = new FormData();
@@ -4320,6 +4356,7 @@ function handlePickedFiles(fileList) {
 
   // Any file that isn't a video, photo, or voice message goes under Files!
   otherFiles.forEach((df) => {
+    const pieces = splitVideoParts(df);
     enqueueAndSend({
       type: 'file',
       file: {
@@ -4327,9 +4364,12 @@ function handlePickedFiles(fileList) {
         ext: getFileExt(df.name),
         size: df.size || 0,
         mime: df.type || 'application/octet-stream',
-        blob: df,
+        blob: pieces[0].blob,
         objectUrl: URL.createObjectURL(df)
-      }
+      },
+      // A file bigger than the Telegram limit goes up in the same pieces a big
+      // video does, instead of failing.
+      parts: pieces.length > 1 ? pieces : undefined
     });
   });
 }
