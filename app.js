@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v17';
+const APP_BUILD = 'v18';
 let buildReported = false;
 
 function workerBase() {
@@ -3602,16 +3602,20 @@ async function toggleTotalEncryption(sub, btn) {
 
 async function updateDiaryEncryptionRow(sub, btn) {
   const mine = await diaryPrivateKey();
+  // The key lives on this phone. Say so before asking the network anything, so
+  // the row is right even offline.
+  if (mine) {
+    sub.textContent = 'On. This phone can read the room.';
+    if (btn) btn.textContent = 'Share key';
+    return;
+  }
   let status = null;
   try {
     status = await workerFetch('/crypto/status');
   } catch {
     status = null;
   }
-  if (mine && status && status.on) {
-    sub.textContent = 'On. This phone can read the room.';
-    if (btn) btn.textContent = 'Share key';
-  } else if (status && status.hasPub && !mine) {
+  if (status && status.hasPub && !mine) {
     sub.textContent = 'Encrypted. This phone needs the family key.';
     if (btn) btn.textContent = 'Unlock';
   } else if (status && !status.hasPub) {
@@ -3622,20 +3626,82 @@ async function updateDiaryEncryptionRow(sub, btn) {
   }
 }
 
+// The family key is this phone's own key printed as text, so it can always be
+// shown again without the worker or the bot DM: nothing to fetch, nothing to
+// remember on a server.
+function showFamilyKeySheet() {
+  const jwk = state.prefs && state.prefs.diaryKey;
+  if (!jwk) {
+    showSnackbar('This phone does not have the family key yet.');
+    return;
+  }
+  const code = diaryShareCode(jwk);
+  openSheet('Family key', (body) => {
+    body.appendChild(
+      el(
+        'p',
+        'setup-subtitle',
+        'Anyone with this key can read the room, so share it privately. It is saved on this phone and this phone can show it again any time, even offline.'
+      )
+    );
+    const box = el('div', 'mono');
+    box.textContent = code;
+    box.style.cssText =
+      'max-height:120px;overflow:auto;padding:14px;border-radius:18px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.10);font-size:12px;line-height:1.55;word-break:break-all;user-select:all;-webkit-user-select:all;';
+    body.appendChild(box);
+    const row = el('div', 'settings-actions-row');
+    row.style.justifyContent = 'flex-end';
+    row.style.gap = '8px';
+    const doneBtn = el('button', 'm3-btn m3-btn-outlined ripple', 'Done');
+    doneBtn.type = 'button';
+    doneBtn.addEventListener('click', () => {
+      haptic(8);
+      closeSheet();
+    });
+    const copyBtn = el('button', 'm3-btn m3-btn-filled ripple', 'Copy code');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', async () => {
+      haptic(10);
+      let ok = false;
+      try {
+        await navigator.clipboard.writeText(code);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(box);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch {
+          // selection is best effort
+        }
+      }
+      showSnackbar(ok ? 'Family key copied' : 'Selected, copy it from the box');
+    });
+    row.append(doneBtn, copyBtn);
+    body.appendChild(row);
+  }, 'family-key');
+}
+
 async function runDiaryEncryptionFlow(sub) {
   const mine = await diaryPrivateKey();
+
+  // Already the key holder: show the share code. No worker call, no network, so
+  // it still works after the bot DM that carried the code is deleted.
+  if (mine) {
+    showFamilyKeySheet();
+    return;
+  }
+
   let status = null;
   try {
     status = await workerFetch('/crypto/status');
   } catch {
     showSnackbar(t('joinFailed'));
-    return;
-  }
-
-  // Already the key holder: show the share code so other phones can unlock.
-  if (mine && status.on) {
-    const code = diaryShareCode(state.prefs.diaryKey);
-    window.prompt('Family key. Give it to your family privately; anyone with it can read the diary.', code);
     return;
   }
 
