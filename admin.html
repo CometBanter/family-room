@@ -538,20 +538,16 @@
       $('pickHint').textContent = 'No unregistered bots seen yet. They show up here once they post in the room, so bulk paste is the quick path.';
       return;
     }
-    $('pickHint').textContent = 'Bots your admin bot has seen. Tap to select.';
+    $('pickHint').textContent = 'Bots your admin bot has seen in a room. Tap one to paste its token from BotFather.';
     list.forEach((b) => {
       const row = document.createElement('div');
       row.className = 'row';
       row.dataset.botId = b.botId;
+      const where = (b.rooms && b.rooms.length) ? b.rooms.join(', ') : 'seen';
       row.innerHTML = '<div class="av">' + String(b.name || 'B').slice(0, 1).toUpperCase() + '</div>' +
-        '<div class="meta"><b>' + esc(b.name) + '</b><small>@' + esc(b.username || 'bot') + '</small></div>' +
-        '<span class="tag">Tap</span>';
-      row.addEventListener('click', () => {
-        haptic(6);
-        row.classList.toggle('sel');
-        row.querySelector('.tag').textContent = row.classList.contains('sel') ? 'Selected' : 'Tap';
-        $('pickBtn').disabled = !host.querySelector('.row.sel');
-      });
+        '<div class="meta"><b>' + esc(b.name) + '</b><small>' + esc(where) + ' · @' + esc(b.username || 'bot') + '</small></div>' +
+        '<span class="tag bad">Needs token</span>';
+      row.addEventListener('click', () => openTokenPrompt(row, b));
       host.appendChild(row);
     });
   }
@@ -565,6 +561,49 @@
 
   function esc(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  }
+
+  // A bot that turned up in a group but whose token we do not hold yet: ask for
+  // the token right here, and the paste both registers it and records the rooms.
+  function openTokenPrompt(row, b) {
+    haptic(8);
+    const existing = row.nextElementSibling;
+    if (existing && existing.classList.contains('rooms-panel')) {
+      existing.remove();
+      return;
+    }
+    document.querySelectorAll('.rooms-panel').forEach((n) => n.remove());
+    const panel = el('div', 'card rooms-panel');
+    panel.style.margin = '4px 0 12px';
+    panel.appendChild(el('b', '', 'Token for ' + (b.name || 'this bot')));
+    const where = (b.rooms && b.rooms.length) ? b.rooms.join(', ') : 'no room seen yet';
+    panel.appendChild(el('p', 'hint', 'Seen in: ' + where + '. Paste its token from BotFather (@BotFather → API Token).'));
+    const input = document.createElement('textarea');
+    input.rows = 2;
+    input.spellcheck = false;
+    input.placeholder = '123456789:AAH...';
+    panel.appendChild(input);
+    const save = el('button', 'btn', 'Save token');
+    save.style.marginTop = '10px';
+    save.addEventListener('click', async () => {
+      const token = input.value.trim();
+      if (!/^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(token)) {
+        toast('That does not look like a bot token');
+        return;
+      }
+      save.disabled = true;
+      try {
+        const r = await api('/admin/members', { tokens: token });
+        showResults(r.results || []);
+        applyState(r);
+        toast('Saved for ' + (b.name || 'member'));
+      } catch (e) {
+        toast('Could not save: ' + e.message);
+        save.disabled = false;
+      }
+    });
+    panel.appendChild(save);
+    row.after(panel);
   }
 
   function renderDetected() {
