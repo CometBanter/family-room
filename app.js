@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v28';
+const APP_BUILD = 'v29';
 let buildReported = false;
 
 function workerBase() {
@@ -406,18 +406,19 @@ async function sendMedia(payload, onProgress = () => {}) {
     return out.every(Boolean) ? out : null;
   };
 
+  // Telegram refuses a media group whose whole request is too big, even when
+  // every piece inside it is fine. So pieces always go up one request at a time.
   const sendSealedAlbum = async (sealedList, kind) => {
-    const caps = sealedList.map((s) => s.envelope);
-    if (sealedList.length === 1) {
+    const sent = [];
+    for (let i = 0; i < sealedList.length; i++) {
       const fd = new FormData();
       fd.append('chat_id', chatId);
-      fd.append('document', sealedList[0].blob, `${kind}.bin`);
-      fd.append('caption', caps[0]);
-      const sent = await tgCall('sendDocument', fd, true);
-      return [sent];
+      fd.append('document', sealedList[i].blob, `${kind}-${i + 1}.bin`);
+      fd.append('caption', sealedList[i].envelope);
+      sent.push(await tgCall('sendDocument', fd, true));
+      onProgress(20 + Math.round((70 * (i + 1)) / sealedList.length));
     }
-    const items = sealedList.map((s, i) => ({ blob: s.blob, fileName: `${kind}-${i + 1}.bin` }));
-    return await sendAlbum(chatId, 'document', items, null, caps);
+    return sent;
   };
 
   const sealedMirrors = (sent, caps, kind) =>
@@ -499,7 +500,17 @@ async function sendMedia(payload, onProgress = () => {}) {
         text: caption || ''
       }];
     } else {
-      const sent = await sendAlbum(chatId, 'video', parts, caption);
+      const sent = [];
+      for (let i = 0; i < parts.length; i++) {
+        const fd = new FormData();
+        fd.append('chat_id', chatId);
+        fd.append('video', parts[i].blob, parts[i].fileName || `video-${i + 1}.mp4`);
+        const mark = `FRP1:${msg.id || 'v'}:${i}:${parts.length}`;
+        fd.append('caption', i === 0 && caption ? `${mark} ${caption}` : mark);
+        fd.append('supports_streaming', 'true');
+        sent.push(await tgCall('sendVideo', fd, true));
+        onProgress(20 + Math.round((70 * (i + 1)) / parts.length));
+      }
       mirrors = (sent || []).map((m, i) => ({
         type: 'video',
         fileId: m && m.video ? m.video.file_id : null,
@@ -601,10 +612,16 @@ async function sendMedia(payload, onProgress = () => {}) {
         onProgress(100);
         return { ok: true, remoteId: `doc_${Date.now()}`, deliveredAt: Date.now(), mirrors: sealedMirrors(sent, sealedParts.map((x) => x.envelope), 'file') };
       }
-      const fdAll = new FormData();
-      fdAll.append('chat_id', chatId);
-      const items = fileParts.map((p, i) => ({ blob: p.blob, fileName: `${f.name}.part${i + 1}` }));
-      const sentPlain = await sendAlbum(chatId, 'document', items, caption);
+      const sentPlain = [];
+      for (let i = 0; i < fileParts.length; i++) {
+        const fdOne = new FormData();
+        fdOne.append('chat_id', chatId);
+        fdOne.append('document', fileParts[i].blob, `${f.name}.part${i + 1}`);
+        const mark = `FRP1:${msg.id || 'f'}:${i}:${fileParts.length}`;
+        fdOne.append('caption', i === 0 && caption ? `${mark} ${caption}` : mark);
+        sentPlain.push(await tgCall('sendDocument', fdOne, true));
+        onProgress(20 + Math.round((70 * (i + 1)) / fileParts.length));
+      }
       onProgress(100);
       return {
         ok: true,
@@ -889,6 +906,18 @@ async function decryptSealedMedia(entries) {
 function diaryToMessagesSync(entries) {
   const ordered = [...entries].sort((a, b) => a.ts - b.ts || (a.partIndex || 0) - (b.partIndex || 0));
   const out = [];  const albums = new Map();
+  for (const e of ordered) {
+    // Pieces of one unsealed file carry a marker in the caption, since Telegram
+    // gives each request its own message with no album to group them.
+    if (e && typeof e.text === 'string') {
+      const m = e.text.match(/^FRP1:([^:]+):(\d+):(\d+)\s?/);
+      if (m) {
+        e.mediaGroup = `frp-${m[1]}`;
+        e.partIndex = Number(m[2]);
+        e.text = e.text.slice(m[0].length);
+      }
+    }
+  }
   for (const e of ordered) {
     if (e.mediaGroup && (e.type === 'photo' || e.type === 'video')) {
       let holder = albums.get(e.mediaGroup);
