@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v37';
+const APP_BUILD = 'v38';
 let buildReported = false;
 
 function workerBase() {
@@ -2295,6 +2295,38 @@ function makeWave(seed, len = 28) {
    BOOT & FIRST-RUN SETUP
    ============================================================================ */
 
+/* Boot splash: the HTML paints instantly, so an installed iPhone app shows the
+   logo instead of a black screen while IndexedDB and the message store load. */
+function hideBootSplash() {
+  const el = document.getElementById('boot-splash');
+  if (!el) return;
+  el.classList.add('boot-splash--done');
+  setTimeout(() => {
+    if (el.parentNode) el.parentNode.removeChild(el);
+  }, 320);
+}
+
+function showBootProblem(message) {
+  const el = document.getElementById('boot-splash');
+  if (!el) return;
+  el.classList.remove('boot-splash--done');
+  const box = document.getElementById('boot-error');
+  if (box) {
+    box.style.display = 'block';
+    box.textContent = message;
+  }
+}
+
+window.addEventListener('error', (e) => {
+  const msg = (e && e.message) || 'Startup error';
+  if (!state.booted) showBootProblem(msg);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  const reason = e && e.reason;
+  const msg = (reason && (reason.message || String(reason))) || 'Startup error';
+  if (!state.booted) showBootProblem(msg);
+});
+
 async function init() {
   state.db = await openDB();
 
@@ -2362,6 +2394,8 @@ async function init() {
       registerPush({ enabled: true, memberId: state.prefs.memberId });
     }
   }
+  state.booted = true;
+  hideBootSplash();
 }
 
 // Keep the room fresh while the app is open (push covers the closed case).
@@ -6111,4 +6145,6 @@ function bindAvatarCropperEvents() {
 }
 
 // Kick off Family Room
-init();
+init().catch((e) => {
+  showBootProblem((e && e.message) || 'Startup failed');
+});
