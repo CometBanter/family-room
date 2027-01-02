@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v30';
+const APP_BUILD = 'v31';
 let buildReported = false;
 
 function workerBase() {
@@ -1015,13 +1015,16 @@ function diaryToMessagesSync(entries) {
         ...base,
         type: 'photos',
         caption: first.text || '',
-        media: item.parts.map((p, i) => ({ objectUrl: fileUrl(p.fileId), label: '', art: 'oliveGarden', seed: i }))
+        media: item.parts.map((p, i) => ({ objectUrl: p.objectUrl || fileUrl(p.fileId), label: '', art: 'oliveGarden', seed: i }))
       };
     }
+    // A sealed piece already has its decrypted blob on this phone. Falling back
+    // to the worker URL here handed the player ciphertext, which is why a
+    // chunked video would not play at all.
     const parts = item.parts.map((p, i) => ({
       title: `${t('partLabel')} ${i + 1}`,
       duration: p.duration || 0,
-      objectUrl: fileUrl(p.fileId)
+      objectUrl: p.objectUrl || fileUrl(p.fileId)
     }));
     return {
       ...base,
