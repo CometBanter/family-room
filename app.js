@@ -4047,7 +4047,14 @@ function renderGroupChrome() {
   const g = activeGroup();
   if (title && g && g.title) title.textContent = g.title;
   const chev = document.getElementById('group-chevron');
-  if (chev) chev.classList.toggle('hidden', (state.groups || []).length < 2);
+  const n = (state.groups || []).length;
+  if (chev) chev.classList.toggle('hidden', n < 2);
+  const srow = document.getElementById('settings-room-row');
+  if (srow) {
+    srow.classList.toggle('hidden', n < 2);
+    const sub = srow.querySelector('small');
+    if (sub && g && g.title) sub.textContent = `${g.title} · ${n} rooms`;
+  }
 }
 
 // Groups are made in Telegram (a bot cannot create one), then /newgroup in it.
@@ -5429,6 +5436,7 @@ async function renderSettings() {
   // Room switcher: always reachable here, not only from the launch prompt, so a
   // member whose bot lives in two rooms can move between them whenever.
   const roomRow = el('div', 'settings-row');
+  roomRow.id = 'settings-room-row';
   const roomText = el('div', 'settings-row-text');
   const roomSub = el('small', '', '');
   roomText.append(el('strong', '', 'Room'), roomSub);
@@ -5437,8 +5445,10 @@ async function renderSettings() {
   const paintRoomRow = () => {
     const g = activeGroup();
     const n = (state.groups || []).length;
-    roomSub.textContent = g && g.title ? `${g.title}${n > 1 ? ` · ${n} rooms` : ''}` : 'Not loaded yet';
-    roomBtn.textContent = n > 1 ? 'Switch' : 'Rooms';
+    // Only a bot that lives in two or more rooms ever sees this row.
+    roomRow.classList.toggle('hidden', n < 2);
+    roomSub.textContent = g && g.title ? `${g.title} · ${n} rooms` : '';
+    roomBtn.textContent = 'Switch';
   };
   paintRoomRow();
   roomBtn.addEventListener('click', () => {
