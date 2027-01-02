@@ -9,7 +9,11 @@
   "orientation": "portrait-primary",
   "background_color": "#0d1211",
   "theme_color": "#0d1211",
-  "categories": ["social", "communication", "photo"],
+  "categories": [
+    "social",
+    "communication",
+    "photo"
+  ],
   "icons": [
     {
       "src": "pwa-192x192.png",
@@ -29,5 +33,28 @@
       "type": "image/png",
       "purpose": "maskable"
     }
-  ]
+  ],
+  "share_target": {
+    "action": "./share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "media",
+          "accept": [
+            "image/*",
+            "video/*",
+            "audio/*",
+            "application/pdf",
+            "text/plain",
+            "application/octet-stream"
+          ]
+        }
+      ]
+    }
+  }
 }

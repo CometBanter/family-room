@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v44';
+const APP_BUILD = 'v45';
 let buildReported = false;
 
 function workerBase() {
@@ -2368,6 +2368,37 @@ window.addEventListener('unhandledrejection', (e) => {
   if (!state.booted) showBootProblem(msg);
 });
 
+// Something was shared into Family Room from another app. The service worker
+// stashed it; pick it up here and drop it straight into the composer.
+async function consumeSharedPayload() {
+  let meta = null;
+  try {
+    const cache = await caches.open('family-room-share');
+    const res = await cache.match('/__share_meta');
+    if (!res) return;
+    meta = await res.json();
+    const files = [];
+    for (let i = 0; i < (meta.count || 0); i++) {
+      const hit = await cache.match(`/__share_file_${i}`);
+      if (!hit) continue;
+      const blob = await hit.blob();
+      const name = decodeURIComponent(hit.headers.get('x-name') || `file-${i}`);
+      files.push(new File([blob], name, { type: hit.headers.get('content-type') || blob.type || 'application/octet-stream' }));
+    }
+    const keys = await cache.keys();
+    await Promise.all(keys.map((k) => cache.delete(k)));
+    const text = [meta.title, meta.text, meta.url].filter(Boolean).join(' ').trim();
+    if (text) {
+      const input = document.getElementById('message-input') || document.getElementById('composer-input');
+      if (input && !input.value) input.value = text;
+    }
+    if (files.length) handlePickedFiles(files);
+    showSnackbar(files.length ? `Shared into Family Room` : 'Shared text ready to send');
+  } catch {
+    // nothing shared, or the cache is gone: nothing to do
+  }
+}
+
 async function init() {
   state.db = await openDB();
 
@@ -2437,6 +2468,14 @@ async function init() {
   }
   state.booted = true;
   hideBootSplash();
+  if (new URLSearchParams(location.search).get('share')) {
+    consumeSharedPayload();
+    try {
+      history.replaceState(null, '', location.pathname);
+    } catch {
+      // older iOS: leave the query string alone
+    }
+  }
 }
 
 // Keep the room fresh while the app is open (push covers the closed case).

@@ -1,6 +1,6 @@
 /* Family Room Service Worker — Offline Caching & App Shell */
-const SHELL_CACHE = 'family-room-shell-v20';
-const RUNTIME_CACHE = 'family-room-runtime-v20';
+const SHELL_CACHE = 'family-room-shell-v21';
+const RUNTIME_CACHE = 'family-room-runtime-v21';
 
 const PRECACHE_URLS = [
   './',
@@ -38,8 +38,42 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Web Share Target: the phone posts what was shared here. The files are stashed
+// in a cache and the app is opened with ?share=1, which picks them up.
+const SHARE_CACHE = 'family-room-share';
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
+  const reqUrl = new URL(request.url);
+  if (request.method === 'POST' && /\/share-target$/.test(reqUrl.pathname)) {
+    event.respondWith(
+      (async () => {
+        try {
+          const form = await request.formData();
+          const files = form.getAll('media').filter((f) => f && f.size);
+          const meta = {
+            title: String(form.get('title') || ''),
+            text: String(form.get('text') || ''),
+            url: String(form.get('url') || ''),
+            count: files.length
+          };
+          const cache = await caches.open(SHARE_CACHE);
+          const keys = await cache.keys();
+          await Promise.all(keys.map((k) => cache.delete(k)));
+          await cache.put('/__share_meta', new Response(JSON.stringify(meta), { headers: { 'content-type': 'application/json' } }));
+          for (let i = 0; i < files.length; i++) {
+            await cache.put(`/__share_file_${i}`, new Response(files[i], {
+              headers: { 'content-type': files[i].type || 'application/octet-stream', 'x-name': encodeURIComponent(files[i].name || `file-${i}`) }
+            }));
+          }
+        } catch (e) {
+          // fall through to the app anyway
+        }
+        return Response.redirect('./?share=1', 303);
+      })()
+    );
+    return;
+  }
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
