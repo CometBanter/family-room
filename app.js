@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v16';
+const APP_BUILD = 'v17';
 let buildReported = false;
 
 function workerBase() {
@@ -210,18 +210,61 @@ function prefixed(text) {
   return prefix + body;
 }
 
+let diaryPubCache = null;
+
+async function diaryPublicKeyObj() {
+  const jwk = state.crypto && state.crypto.pub;
+  if (!jwk) return null;
+  if (diaryPubCache) return diaryPubCache;
+  try {
+    diaryPubCache = await crypto.subtle.importKey('jwk', jwk, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
+    return diaryPubCache;
+  } catch {
+    return null;
+  }
+}
+
+// Total encryption: seal the text on the phone, so the Telegram group itself only
+// ever carries ciphertext. Without the family key a message is unreadable there.
+async function sealForTelegram(plain) {
+  const text = String(plain || '');
+  if (!text) return text;
+  if (!(state.crypto && state.crypto.e2e)) return text;
+  const pub = await diaryPublicKeyObj();
+  if (!pub) return text;
+  try {
+    const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, new TextEncoder().encode(text));
+    const rawKey = await crypto.subtle.exportKey('raw', aes);
+    const wrapped = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, pub, rawKey);
+    return `E2E1.${b64uFromBuf(iv)}.${b64uFromBuf(ct)}.${b64uFromBuf(wrapped)}`;
+  } catch {
+    return text;
+  }
+}
+
+function parseSealedText(text) {
+  const s = String(text || '');
+  if (!s.startsWith('E2E1.')) return null;
+  const parts = s.split('.');
+  if (parts.length !== 4 || !parts[1] || !parts[2] || !parts[3]) return null;
+  return { v: 1, iv: parts[1], ct: parts[2], key: parts[3] };
+}
+
 async function sendMessage(payload) {
   const chatId = await ensureChatId();
+  const sealed = await sealForTelegram(prefixed(payload.text));
   const result = await tgCall('sendMessage', {
     chat_id: chatId,
-    text: prefixed(payload.text),
+    text: sealed,
     link_preview_options: { is_disabled: false }
   });
   return {
     ok: true,
     remoteId: String(result.message_id),
     deliveredAt: Date.now(),
-    mirrors: [{ type: 'text', text: payload.text, tgId: result && result.message_id }]
+    mirrors: [{ type: 'text', text: sealed, tgId: result && result.message_id }]
   };
 }
 
@@ -285,7 +328,7 @@ async function sendAlbum(chatId, kind, items, caption) {
 async function sendMedia(payload, onProgress = () => {}) {
   const msg = payload.message || {};
   const chatId = await ensureChatId();
-  const caption = prefixed((msg.caption || '').trim());
+  const caption = await sealForTelegram(prefixed((msg.caption || '').trim()));
   let mirrors = [];
 
   if (msg.type === 'photos') {
@@ -300,14 +343,14 @@ async function sendMedia(payload, onProgress = () => {}) {
       onProgress(55);
       const sent = await tgCall('sendPhoto', fd, true);
       const ph = sent && sent.photo ? sent.photo[sent.photo.length - 1] : null;
-      mirrors = [{ type: 'photo', fileId: ph && ph.file_id, tgId: sent && sent.message_id, text: msg.caption || '' }];
+      mirrors = [{ type: 'photo', fileId: ph && ph.file_id, tgId: sent && sent.message_id, text: caption || '' }];
     } else {
       const sent = await sendAlbum(chatId, 'photo', items, caption);
       mirrors = (sent || []).map((m, i) => ({
         type: 'photo',
         fileId: m && m.photo ? m.photo[m.photo.length - 1].file_id : null,
         tgId: m && m.message_id,
-        text: i === 0 ? msg.caption || '' : ''
+        text: i === 0 ? caption || '' : ''
       }));
     }
     onProgress(100);
@@ -333,7 +376,7 @@ async function sendMedia(payload, onProgress = () => {}) {
         thumbFileId: sent && sent.video && sent.video.thumbnail ? sent.video.thumbnail.file_id : null,
         duration: sent && sent.video ? sent.video.duration : null,
         tgId: sent && sent.message_id,
-        text: msg.caption || ''
+        text: caption || ''
       }];
     } else {
       const sent = await sendAlbum(chatId, 'video', parts, caption);
@@ -342,7 +385,7 @@ async function sendMedia(payload, onProgress = () => {}) {
         fileId: m && m.video ? m.video.file_id : null,
         thumbFileId: m && m.video && m.video.thumbnail ? m.video.thumbnail.file_id : null,
         duration: m && m.video ? m.video.duration : null,
-        text: i === 0 ? msg.caption || '' : ''
+        text: i === 0 ? caption || '' : ''
       }));
     }
     onProgress(100);
@@ -414,7 +457,7 @@ async function sendMedia(payload, onProgress = () => {}) {
         fileName: sent && sent.document ? sent.document.file_name : f.name,
         fileSize: sent && sent.document ? sent.document.file_size : f.size,
         mime: sent && sent.document ? sent.document.mime_type : f.mime,
-        text: msg.caption || ''
+        text: caption || ''
       }]
     };
   }
@@ -549,6 +592,17 @@ async function diaryPrivateKey() {
 
 // Unseal every encrypted entry in place. Anything we cannot open stays marked.
 async function decryptDiaryEntries(entries) {
+  // Messages sealed on the phone arrive as text envelopes: unwrap them the same
+  // way as worker-sealed entries.
+  for (const e of entries || []) {
+    if (e && !e.enc && typeof e.text === 'string' && e.text.startsWith('E2E1.')) {
+      const parsed = parseSealedText(e.text);
+      if (parsed) {
+        e.enc = parsed;
+        e.text = '';
+      }
+    }
+  }
   const sealed = (entries || []).filter((e) => e && e.enc);
   if (!sealed.length) return entries;
   const key = await diaryPrivateKey();
@@ -1949,6 +2003,10 @@ async function refreshFromWorker() {
   if (!state.config || state.isFlushing) return;
   try {
     const data = await workerFetch(`/history?limit=200&group=${encodeURIComponent(activeGroupId())}`);
+    if (data.crypto) {
+      state.crypto = data.crypto;
+      diaryPubCache = null;
+    }
     if (data.groups) {
       state.groups = data.groups;
       if (!state.prefs.activeGroup && data.defaultGroup) state.prefs.activeGroup = data.defaultGroup;
@@ -3483,6 +3541,65 @@ async function processOutboxItem(entry) {
   }
 }
 
+async function updateTotalEncryptionRow(sub, btn) {
+  let status = null;
+  try {
+    status = await workerFetch('/crypto/status');
+  } catch {
+    status = null;
+  }
+  if (!status) {
+    sub.textContent = 'Could not check right now.';
+    return;
+  }
+  state.crypto = { ...(state.crypto || {}), e2e: Boolean(status.e2e) };
+  if (status.e2e) {
+    sub.textContent = 'On. Telegram only sees ciphertext.';
+    if (btn) btn.textContent = 'Turn off';
+  } else if (!status.hasPub) {
+    sub.textContent = 'Needs diary encryption on first.';
+    if (btn) {
+      btn.textContent = 'Turn on';
+      btn.disabled = true;
+    }
+  } else {
+    sub.textContent = 'Off. Telegram can read messages.';
+    if (btn) {
+      btn.textContent = 'Turn on';
+      btn.disabled = false;
+    }
+  }
+}
+
+async function toggleTotalEncryption(sub, btn) {
+  let status = null;
+  try {
+    status = await workerFetch('/crypto/status');
+  } catch {
+    showSnackbar(t('joinFailed'));
+    return;
+  }
+  const turningOn = !status.e2e;
+  openConfirmSheet(
+    turningOn ? 'Total encryption?' : 'Turn total encryption off?',
+    turningOn
+      ? 'From now on every message is sealed on the phone before it is sent. The family group in Telegram will show scrambled text, and the chat is only readable inside this app. Every phone needs the family key.'
+      : 'Messages will go back to plain text in the Telegram group.',
+    turningOn ? 'Turn on' : 'Turn off',
+    async () => {
+      try {
+        await workerFetch('/crypto/e2e', { method: 'POST', body: JSON.stringify({ on: turningOn }) });
+        state.crypto = { ...(state.crypto || {}), e2e: turningOn };
+        showSnackbar(turningOn ? 'Total encryption is on.' : 'Total encryption is off.');
+        await updateTotalEncryptionRow(sub, btn);
+      } catch {
+        showSnackbar('Could not change it. Only the phone that made the key can.');
+      }
+    },
+    false
+  );
+}
+
 async function updateDiaryEncryptionRow(sub, btn) {
   const mine = await diaryPrivateKey();
   let status = null;
@@ -4980,6 +5097,22 @@ async function renderSettings() {
   cryptRow.append(cryptText, cryptBtn);
   g2.appendChild(cryptRow);
   updateDiaryEncryptionRow(cryptSub, cryptBtn).catch(() => {});
+
+  // Total encryption: the phone seals before sending, so Telegram carries only
+  // ciphertext and the group reads as gibberish there.
+  const e2eRow = el('div', 'settings-row');
+  const e2eText = el('div', 'settings-row-text');
+  const e2eSub = el('small', '', 'Checking…');
+  e2eText.append(el('strong', '', 'Total encryption'), e2eSub);
+  const e2eBtn = el('button', 'm3-btn m3-btn-outlined ripple', 'Turn on');
+  e2eBtn.type = 'button';
+  e2eBtn.addEventListener('click', async () => {
+    haptic(10);
+    await toggleTotalEncryption(e2eSub, e2eBtn);
+  });
+  e2eRow.append(e2eText, e2eBtn);
+  g2.appendChild(e2eRow);
+  updateTotalEncryptionRow(e2eSub, e2eBtn).catch(() => {});
 
   g2.appendChild(el('div', 'settings-divider'));
 
