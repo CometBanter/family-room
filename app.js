@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v27';
+const APP_BUILD = 'v28';
 let buildReported = false;
 
 function workerBase() {
@@ -3782,6 +3782,29 @@ function summarizeOutgoing(msg) {
   return t('textLabel');
 }
 
+// Anything queued before large files were split is still one giant blob. Cut it
+// into the same pieces a fresh upload would use, in place, so a retry works.
+async function rechunkMessageIfNeeded(msg) {
+  try {
+    if (!msg) return msg;
+    if (msg.type === 'video') {
+      const parts = Array.isArray(msg.parts) ? msg.parts : [];
+      if (parts.length === 1 && parts[0] && parts[0].blob && parts[0].blob.size > MEDIA_CHUNK) {
+        msg.parts = splitVideoParts(parts[0].blob);
+      }
+    } else if (msg.type === 'file') {
+      const f = msg.file || {};
+      const parts = Array.isArray(msg.parts) ? msg.parts : [];
+      if (parts.length <= 1 && f.blob && f.blob.size > MEDIA_CHUNK) {
+        msg.parts = splitVideoParts(f.blob);
+      }
+    }
+  } catch {
+    // if the blob is gone the send will fail with its own error
+  }
+  return msg;
+}
+
 async function processOutboxItem(entry) {
   if (state.isOfflineEffective()) {
     entry.status = 'queued';
@@ -3795,6 +3818,11 @@ async function processOutboxItem(entry) {
 
   const msg = state.messages.find((m) => m.id === entry.id);
   if (!msg) return;
+
+  // A queued upload can be older than the chunker: Retry used to replay the
+  // whole file and Telegram refused it every time. Cut it up before sending so
+  // an old item can actually go through.
+  await rechunkMessageIfNeeded(msg);
 
   entry.status = 'sending';
   entry.error = null;
