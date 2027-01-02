@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v26';
+const APP_BUILD = 'v27';
 let buildReported = false;
 
 function workerBase() {
@@ -721,7 +721,8 @@ function diaryToMessage(e) {
         ext: fileExtOf(e.fileName || '', e.mime || ''),
         size: e.fileSize || 0,
         mime: e.mime || 'application/octet-stream',
-        objectUrl: e.objectUrl || fileUrl(e.fileId)
+        objectUrl: e.objectUrl || fileUrl(e.fileId),
+        parts: e.chunkParts || null
       }
     };
   }
@@ -940,7 +941,27 @@ function diaryToMessagesSync(entries) {
     }
     deduped.push(e);
   }
-  return deduped.map((item) => {
+  // A large file arrives as several documents. Show it as one file whose single
+  // download stitches the pieces back into the original.
+  const fileGroups = new Map();
+  for (const e of deduped) {
+    if (e && e.type === 'document' && e.mediaGroup) {
+      if (!fileGroups.has(e.mediaGroup)) fileGroups.set(e.mediaGroup, []);
+      fileGroups.get(e.mediaGroup).push(e);
+    }
+  }
+  const drop = new Set();
+  for (const group of fileGroups.values()) {
+    if (group.length < 2) continue;
+    group.sort((a, b) => (a.partIndex || 0) - (b.partIndex || 0));
+    const first = group[0];
+    first.chunkParts = group.map((g) => ({ objectUrl: g.objectUrl || fileUrl(g.fileId), name: g.fileName || 'part' }));
+    first.fileName = String(first.fileName || 'file').replace(/\.part\d+$/i, '');
+    group.slice(1).forEach((g) => drop.add(g.id));
+  }
+  const merged = drop.size ? deduped.filter((e) => !drop.has(e.id)) : deduped;
+
+  return merged.map((item) => {
     if (!item.parts) return diaryToMessage(item);
     const first = item.parts[0];
     const base = {
@@ -5011,15 +5032,49 @@ function openFilePreviewSheet(item) {
     if (note) body.appendChild(el('p', 'm3-field-hint', note));
     if (!f.objectUrl) body.appendChild(el('p', 'm3-field-hint', t('fileMockNote')));
 
-    if (f.objectUrl) {
+    if (f.objectUrl || (f.parts && f.parts.length)) {
+      // A file that went up in pieces comes back down as one file: fetch every
+      // piece in order, join them, and save under the original name.
       const dlBtn = el('a', 'm3-btn m3-btn-filled ripple', t('downloadFile'));
-      dlBtn.href = f.objectUrl;
-      dlBtn.download = f.name || 'file';
       dlBtn.style.textDecoration = 'none';
-      dlBtn.addEventListener('click', () => {
-        haptic(10);
-        showSnackbar(t('fileReadyToast'));
-      });
+      if (f.parts && f.parts.length > 1) {
+        dlBtn.href = '#';
+        dlBtn.textContent = `${t('downloadFile')} (${f.parts.length} parts)`;
+        dlBtn.addEventListener('click', async (ev) => {
+          ev.preventDefault();
+          haptic(10);
+          dlBtn.textContent = 'Joining parts…';
+          try {
+            const blobs = [];
+            for (const part of f.parts) {
+              const res = await fetch(part.objectUrl);
+              if (!res.ok) throw new Error('part');
+              blobs.push(await res.blob());
+            }
+            const whole = new Blob(blobs, { type: f.mime || 'application/octet-stream' });
+            const url = URL.createObjectURL(whole);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = f.name || 'file';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 60000);
+            dlBtn.textContent = t('downloadFile');
+            showSnackbar(t('fileReadyToast'));
+          } catch {
+            dlBtn.textContent = t('downloadFile');
+            showSnackbar('Could not join the parts. Check the connection.');
+          }
+        });
+      } else {
+        dlBtn.href = f.objectUrl;
+        dlBtn.download = f.name || 'file';
+        dlBtn.addEventListener('click', () => {
+          haptic(10);
+          showSnackbar(t('fileReadyToast'));
+        });
+      }
       body.appendChild(dlBtn);
     } else {
       const closeBtn = el('button', 'm3-btn m3-btn-tonal ripple', t('cancel'));
