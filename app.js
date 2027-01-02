@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v43';
+const APP_BUILD = 'v44';
 let buildReported = false;
 
 function workerBase() {
@@ -5282,7 +5282,7 @@ function openFilePreviewSheet(item) {
         try {
           let url = f.objectUrl;
           if (!url && f.fileId) url = await ensureSealed(f.fileId);
-          if (!url) throw new Error('no file');
+          if (!url) throw new Error('no decrypted copy for this file');
           f.objectUrl = url;
           frame.innerHTML = '';
           if (ext === 'pdf' || String(f.mime || '') === 'application/pdf') {
@@ -5309,7 +5309,13 @@ function openFilePreviewSheet(item) {
             pre.textContent = await (await fetch(url)).text();
             frame.appendChild(pre);
           }
-        } catch {
+        } catch (err) {
+          // Report the real reason so a failed preview is diagnosable instead of
+          // just "didn't work".
+          reportToWorker('/client-error', {
+            code: 'preview_error',
+            error: `${(err && err.name) || 'Error'}: ${(err && err.message) || ''} ext=${ext} sealed=${Boolean(f.sealed)} hasId=${Boolean(f.fileId)}`
+          }).catch(() => {});
           frame.innerHTML = '';
           frame.appendChild(el('span', 'm3-field-hint', 'Preview not available. Use download.'));
         }
