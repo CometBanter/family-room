@@ -20,7 +20,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./styles.css?v=8" />
+    <link rel="stylesheet" href="./styles.css?v=9" />
   </head>
   <body>
     <!-- First-Run One-Time Setup Screen (shown when IndexedDB has no saved credentials) -->
@@ -47,6 +47,18 @@
           <p class="setup-subtitle" data-i18n="setupSubtitle">
             Connect your private Telegram bot and Cloudflare worker once. Credentials stay encrypted-in-browser inside IndexedDB and never leave this device.
           </p>
+
+          <div id="setup-choice" class="setup-choice">
+            <button type="button" id="setup-choice-new" class="m3-btn m3-btn-filled ripple">
+              <span>New room</span>
+            </button>
+            <button type="button" id="setup-choice-join" class="m3-btn m3-btn-outlined ripple">
+              <span>Existing room</span>
+            </button>
+            <p class="setup-subtitle setup-choice-note">
+              Start a brand new family room, or sign in to one you already belong to.
+            </p>
+          </div>
 
           <form id="setup-form" class="setup-form" novalidate>
             <div class="m3-field">
@@ -149,6 +161,50 @@
               <span class="btn-icon-end" id="setup-submit-arrow" aria-hidden="true"></span>
             </button>
           </form>
+        </div>
+
+        <!-- New room: admin bot token, then the bot guides the rest -->
+        <div id="setup-newroom-view" class="setup-newroom-view hidden">
+          <h1 class="setup-title">New room</h1>
+          <p class="setup-subtitle">
+            Paste the token of the bot that will run this room. It will message you on Telegram with the
+            steps, and this screen follows along.
+          </p>
+          <div class="m3-field">
+            <label for="setup-admin-token" class="m3-field-label">Admin bot token</label>
+            <div class="m3-input-wrap">
+              <input
+                type="password"
+                id="setup-admin-token"
+                class="m3-input mono"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="123456789:AA..."
+              />
+              <button type="button" class="icon-btn eye-btn ripple" data-toggle-visibility="setup-admin-token" aria-label="Show token"></button>
+            </div>
+            <p class="m3-field-error" id="setup-admin-error" role="alert"></p>
+          </div>
+          <button type="button" id="setup-newroom-create" class="m3-btn m3-btn-filled setup-submit ripple">
+            <span>Create room</span>
+          </button>
+          <button type="button" id="setup-newroom-back" class="m3-btn m3-btn-text ripple">Back</button>
+        </div>
+
+        <!-- Guided setup: mirrors the bot's own steps, live status -->
+        <div id="setup-guide-view" class="setup-guide-view hidden">
+          <h1 class="setup-title">Building your room</h1>
+          <ol class="setup-guide-steps">
+            <li>Create one bot per person with @BotFather, using /newbot.</li>
+            <li>For each bot: BotFather, Bot Settings, Group Privacy OFF, then Bot-to-Bot Communication Mode enabled.</li>
+            <li>Send each bot's token to your admin bot: <span class="mono">/add 12345:ABC...</span></li>
+            <li>Make a Telegram group, add the admin bot and every member bot, then send <span class="mono">/setgroup</span> in that group.</li>
+          </ol>
+          <p id="setup-guide-status" class="setup-subtitle">Waiting for your admin bot to report progress.</p>
+          <button type="button" id="setup-guide-finish" class="m3-btn m3-btn-filled setup-submit ripple hidden">
+            <span>Room is live, sign in</span>
+          </button>
+          <button type="button" id="setup-guide-back" class="m3-btn m3-btn-text ripple">Back</button>
         </div>
 
         <!-- Waiting for Approval State -->
@@ -416,6 +472,6 @@
     <!-- Snackbar / Toast Container -->
     <div id="snackbar" class="snackbar hidden" role="status" aria-live="polite"></div>
 
-    <script type="module" src="./app.js?v=8"></script>
+    <script type="module" src="./app.js?v=9"></script>
   </body>
 </html>

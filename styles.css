@@ -3023,3 +3023,46 @@ html[dir='rtl'] .seed-btn {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---- Rooms: choice, new room, guided setup ---- */
+.setup-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 8px;
+}
+.setup-choice .m3-btn {
+  min-height: 52px;
+  width: 100%;
+}
+.setup-choice-note {
+  margin-top: 4px;
+  text-align: center;
+}
+.setup-newroom-view,
+.setup-guide-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.setup-guide-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--md-on-surface-variant);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.setup-guide-steps li::marker {
+  color: var(--md-primary);
+  font-weight: 600;
+}
+.setup-guide-view .mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  background: var(--md-surface-container-high, rgba(255, 255, 255, 0.06));
+  padding: 1px 6px;
+  border-radius: 6px;
+}

@@ -8,15 +8,24 @@
 
 // The deployed worker. This is the default value shown in setup.
 const DEFAULT_WORKER_URL = 'https://family-room.familyroom.workers.dev';
+// The shared service that hosts new rooms. Existing rooms keep their own worker.
+const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v8';
+const APP_BUILD = 'v9';
 let buildReported = false;
 
 function workerBase() {
   const url = (state.config && state.config.workerUrl) || DEFAULT_WORKER_URL;
   return String(url).replace(/\/+$/, '');
+}
+
+// Rooms share one service, each under its own id. The family room on its own
+// worker has no room id, so its paths stay exactly as they were.
+function apiBase() {
+  const room = state.prefs && state.prefs.roomId;
+  return room ? `${workerBase()}/r/${encodeURIComponent(room)}` : workerBase();
 }
 
 function deviceHeaders() {
@@ -29,7 +38,7 @@ function deviceHeaders() {
 
 function reportToWorker(path, payload) {
   try {
-    fetch(workerBase() + path, {
+    fetch(apiBase() + path, {
       method: 'POST',
       headers: deviceHeaders(),
       body: JSON.stringify({ build: APP_BUILD, ...payload })
@@ -40,7 +49,7 @@ function reportToWorker(path, payload) {
 }
 
 async function workerFetch(path, options = {}) {
-  const res = await fetch(workerBase() + path, {
+  const res = await fetch(apiBase() + path, {
     ...options,
     headers: { ...deviceHeaders(), ...(options.headers || {}) }
   });
@@ -118,7 +127,7 @@ async function relayCall(method, payload, isForm = false) {
     fd.append('method', method);
     let res;
     try {
-      res = await fetch(`${workerBase()}/relay/file`, { method: 'POST', headers: relayHeaders(), body: fd });
+      res = await fetch(`${apiBase()}/relay/file`, { method: 'POST', headers: relayHeaders(), body: fd });
     } catch {
       throw new Error(t('uploadFailed'));
     }
@@ -416,7 +425,7 @@ function fileUrl(fileId) {
   if (!fileId) return null;
   const d = encodeURIComponent(state.prefs.deviceId || '');
   const k = encodeURIComponent(state.prefs.deviceKey || '');
-  return `${workerBase()}/file/${encodeURIComponent(fileId)}?d=${d}&k=${k}`;
+  return `${apiBase()}/file/${encodeURIComponent(fileId)}?d=${d}&k=${k}`;
 }
 
 function diaryToMessage(e) {
@@ -1322,7 +1331,7 @@ function memberPhoto(member) {
 async function loadMemberPhotos() {
   if (!state.config || state.prefs.approvalStatus !== 'approved') return;
   try {
-    const res = await fetch(`${workerBase()}/profiles`, { headers: deviceHeaders() });
+    const res = await fetch(`${apiBase()}/profiles`, { headers: deviceHeaders() });
     const data = await res.json();
     const map = {};
     (data.profiles || []).forEach((p) => {
@@ -1812,7 +1821,15 @@ async function init() {
 
   // Decide whether to show Setup Form, Waiting for Approval, or straight to Chats
   if (!state.config) {
-    showSetupScreen('form');
+    let afterRoom = null;
+    try {
+      afterRoom = localStorage.getItem('fr_after_room');
+      if (afterRoom) localStorage.removeItem('fr_after_room');
+    } catch {
+      afterRoom = null;
+    }
+    showSetupScreen(afterRoom || state.prefs.roomId ? 'form' : 'choice');
+    if (afterRoom) showSnackbar('Room created. Sign in with your own bot token.');
   } else if (state.prefs.approvalStatus === 'pending') {
     showSetupScreen('approval');
     startApprovalWatch();
@@ -1913,6 +1930,137 @@ function updateNavIcons() {
   });
 }
 
+function stopGuideWatch() {
+  if (state.guideTimer) {
+    clearInterval(state.guideTimer);
+    state.guideTimer = null;
+  }
+}
+
+// New room: the admin bot token creates the room on the shared service, then
+// this screen follows the bot's own setup steps.
+async function createRoomFromAdminToken() {
+  const input = document.getElementById('setup-admin-token');
+  const errEl = document.getElementById('setup-admin-error');
+  const btn = document.getElementById('setup-newroom-create');
+  if (!input || !errEl) return;
+  const token = (input.value || '').trim();
+  if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(token)) {
+    errEl.textContent = t('invalidToken');
+    haptic([24, 30, 24]);
+    return;
+  }
+  errEl.textContent = '';
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch(`${DEFAULT_WORKER_URL}/rooms/new`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data.ok) {
+      errEl.textContent =
+        data && data.error === 'bot_in_use'
+          ? 'That bot is already running another room. Use a fresh bot for a new room.'
+          : 'Could not create the room. Check the token and try again.';
+      haptic([24, 30, 24]);
+      return;
+    }
+    state.pendingRoom = {
+      roomId: data.roomId,
+      workerUrl: data.workerUrl || DEFAULT_WORKER_URL,
+      bot: data.bot || null
+    };
+    input.value = '';
+    showSetupScreen('guide');
+  } catch {
+    errEl.textContent = t('joinFailed');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function startGuideWatch() {
+  stopGuideWatch();
+  const tick = async () => {
+    const room = state.pendingRoom;
+    if (!room) return;
+    try {
+      const res = await fetch(`${room.workerUrl}/rooms/info?room=${encodeURIComponent(room.roomId)}`);
+      const data = await res.json().catch(() => null);
+      if (!data || !data.ok) return;
+      const status = document.getElementById('setup-guide-status');
+      const finish = document.getElementById('setup-guide-finish');
+      if (data.ready) {
+        if (status) status.textContent = `Room is live. Members: ${data.members}. Group: ${data.groupTitle || 'set'}.`;
+        if (finish) finish.classList.remove('hidden');
+        stopGuideWatch();
+      } else if (status) {
+        status.textContent = `Members registered: ${data.members || 0} - Group: ${data.groupTitle || 'not set yet'}`;
+      }
+    } catch {
+      // offline or the service is slow: the next tick retries
+    }
+  };
+  tick();
+  state.guideTimer = setInterval(tick, 5000);
+}
+
+// The creator is done being the admin on this device: leave nothing behind.
+async function wipeEverything() {
+  for (const store of ['config', 'prefs', 'messages', 'outbox']) {
+    try {
+      await dbClear(store);
+    } catch {
+      // store may not exist yet
+    }
+  }
+  try {
+    if (state.db && state.db.close) state.db.close();
+    indexedDB.deleteDatabase(DB_NAME);
+  } catch {
+    // ignore
+  }
+  try {
+    localStorage.clear();
+  } catch {
+    // ignore
+  }
+  try {
+    sessionStorage.clear();
+  } catch {
+    // ignore
+  }
+  try {
+    if (window.caches) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function finishRoomCreation() {
+  const bot = state.pendingRoom && state.pendingRoom.bot;
+  await wipeEverything();
+  try {
+    localStorage.setItem('fr_after_room', bot || '1');
+  } catch {
+    // ignore
+  }
+  location.reload();
+}
+
 function showSetupScreen(mode = 'form') {
   state.setupSelectedMember = state.prefs.memberId || '';
   document.getElementById('app-shell').classList.add('hidden');
@@ -1920,17 +2068,57 @@ function showSetupScreen(mode = 'form') {
 
   const formView = document.getElementById('setup-form-view');
   const approvalView = document.getElementById('setup-approval-view');
+  const newRoomView = document.getElementById('setup-newroom-view');
+  const guideView = document.getElementById('setup-guide-view');
+  const choice = document.getElementById('setup-choice');
+  const form = document.getElementById('setup-form');
+  const all = [formView, approvalView, newRoomView, guideView];
+  const hideAll = () => all.forEach((v) => v && v.classList.add('hidden'));
 
   if (mode === 'approval') {
-    formView.classList.add('hidden');
+    hideAll();
+    formView.classList.remove('hidden');
     approvalView.classList.remove('hidden');
+    if (choice) choice.classList.add('hidden');
+    if (form) form.classList.add('hidden');
     updateApprovalView();
     return;
   }
+
   stopApprovalWatch();
+  stopGuideWatch();
+
+  if (mode === 'choice') {
+    hideAll();
+    formView.classList.remove('hidden');
+    if (choice) choice.classList.remove('hidden');
+    if (form) form.classList.add('hidden');
+    const t1 = document.getElementById('setup-title');
+    if (t1) t1.textContent = 'Family Room';
+    return;
+  }
+
+  if (mode === 'newroom') {
+    hideAll();
+    newRoomView.classList.remove('hidden');
+    const err = document.getElementById('setup-admin-error');
+    if (err) err.textContent = '';
+    return;
+  }
+
+  if (mode === 'guide') {
+    hideAll();
+    guideView.classList.remove('hidden');
+    startGuideWatch();
+    return;
+  }
 
   approvalView.classList.add('hidden');
+  newRoomView.classList.add('hidden');
+  guideView.classList.add('hidden');
   formView.classList.remove('hidden');
+  if (choice) choice.classList.add('hidden');
+  if (form) form.classList.remove('hidden');
 
   // Pre-fill existing fields when editing
   const nameInput = document.getElementById('setup-name');
@@ -2286,6 +2474,32 @@ function bindGlobalEvents() {
     state.prefs.approvalStatus = 'pending';
 
     await saveConfig('', effectiveWorker, null, tokenInput.value);
+    // A room on the shared service is found from the bot token itself, so the
+    // member never has to know the room id or the service URL.
+    state.prefs.roomId = null;
+    let resolvedWorker = effectiveWorker;
+    for (const base of [effectiveWorker, ROOMS_URL]) {
+      try {
+        const lr = await fetch(`${base.replace(/\/+$/, '')}/rooms/lookup`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ token: tokenInput.value.trim() })
+        });
+        const ld = await lr.json().catch(() => null);
+        if (ld && ld.ok && ld.roomId) {
+          state.prefs.roomId = ld.roomId;
+          resolvedWorker = ld.workerUrl || base;
+          break;
+        }
+      } catch {
+        // not a rooms service, or offline: try the next one
+      }
+    }
+    if (resolvedWorker !== effectiveWorker) {
+      await saveConfig('', resolvedWorker, null, tokenInput.value);
+      if (workerInput) workerInput.value = resolvedWorker;
+    }
+    await savePrefs();
     await savePrefs();
     await ensureDeviceIdentity();
 
@@ -2324,6 +2538,51 @@ function bindGlobalEvents() {
     showSetupScreen('approval');
     startApprovalWatch();
   });
+
+  // Room choice, new-room creation and the guided setup screen
+  const choiceNew = document.getElementById('setup-choice-new');
+  if (choiceNew) {
+    choiceNew.addEventListener('click', () => {
+      haptic(10);
+      showSetupScreen('newroom');
+    });
+  }
+  const choiceJoin = document.getElementById('setup-choice-join');
+  if (choiceJoin) {
+    choiceJoin.addEventListener('click', () => {
+      haptic(10);
+      showSetupScreen('form');
+    });
+  }
+  const newRoomBack = document.getElementById('setup-newroom-back');
+  if (newRoomBack) {
+    newRoomBack.addEventListener('click', () => {
+      haptic(8);
+      showSetupScreen('choice');
+    });
+  }
+  const newRoomCreate = document.getElementById('setup-newroom-create');
+  if (newRoomCreate) {
+    newRoomCreate.addEventListener('click', () => {
+      haptic(10);
+      createRoomFromAdminToken();
+    });
+  }
+  const guideBack = document.getElementById('setup-guide-back');
+  if (guideBack) {
+    guideBack.addEventListener('click', () => {
+      haptic(8);
+      stopGuideWatch();
+      showSetupScreen('choice');
+    });
+  }
+  const guideFinish = document.getElementById('setup-guide-finish');
+  if (guideFinish) {
+    guideFinish.addEventListener('click', async () => {
+      haptic([10, 20, 14]);
+      await finishRoomCreation();
+    });
+  }
 
   // Bottom Navigation tabs
   document.querySelectorAll('.nav-tab').forEach((tab) => {
@@ -4554,7 +4813,7 @@ async function renderSettings() {
       state.setupAvatarDataUrl = null;
       await dbClear('config');
       await savePrefs();
-      showSetupScreen('form');
+      showSetupScreen('choice');
     }, true);
   });
 
