@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v34';
+const APP_BUILD = 'v35';
 let buildReported = false;
 
 function workerBase() {
@@ -893,7 +893,9 @@ async function decryptSealedMedia(entries) {
       const ct = await res.arrayBuffer();
       const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bufFromB64u(env.iv) }, aes, ct);
       const m = env.meta || {};
-      e.objectUrl = URL.createObjectURL(new Blob([plain], { type: m.m || 'application/octet-stream' }));
+      const plainBlob = new Blob([plain], { type: m.m || 'application/octet-stream' });
+      e.blob = plainBlob;
+      e.objectUrl = URL.createObjectURL(plainBlob);
       e.mediaOpen = true;
       e.mediaEnv = env;
       if (m.m) e.mime = m.m;
@@ -1022,9 +1024,25 @@ function diaryToMessagesSync(entries) {
         media: item.parts.map((p, i) => ({ objectUrl: p.objectUrl || fileUrl(p.fileId), label: '', art: 'oliveGarden', seed: i }))
       };
     }
-    // A sealed piece already has its decrypted blob on this phone. Falling back
-    // to the worker URL here handed the player ciphertext, which is why a
-    // chunked video would not play at all.
+    // A sliced video is not a playable video on its own: most phone recordings
+    // keep their index at the END of the file, so a single piece has no header
+    // and the player refuses it. Join the decrypted pieces back into one blob
+    // and let the browser play that.
+    const allDecrypted = item.parts.every((p) => p && p.blob);
+    if (allDecrypted && item.parts.length > 1) {
+      const firstMime = String(item.parts[0].mime || '');
+      const mime = firstMime.startsWith('video/') ? firstMime : 'video/mp4';
+      const whole = new Blob(item.parts.map((p) => p.blob), { type: mime });
+      const wholeUrl = URL.createObjectURL(whole);
+      return {
+        ...base,
+        type: 'video',
+        caption: first.text || '',
+        objectUrl: wholeUrl,
+        chunkCount: item.parts.length,
+        parts: [{ title: t('videoLabel'), duration: 0, objectUrl: wholeUrl }]
+      };
+    }
     const parts = item.parts.map((p, i) => ({
       title: `${t('partLabel')} ${i + 1}`,
       duration: p.duration || 0,
