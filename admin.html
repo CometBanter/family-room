@@ -106,6 +106,8 @@
     font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;word-break:break-all;
     background:#0b120f;border:1px solid var(--line);border-radius:12px;padding:11px;color:#b8e8d6;margin-top:10px;
   }
+  .row.sel{border-color:rgba(92,225,176,.55);background:rgba(92,225,176,.08)}
+  .banner{margin:0 0 14px;padding:11px 14px;border-radius:16px;font-size:12.5px;line-height:1.45;background:rgba(255,196,110,.10);border:1px solid rgba(255,196,110,.28);color:#ffd9a1}
   .toast{
     position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translate(-50%,20px);
     background:#20332b;color:var(--text);border:1px solid var(--line);border-radius:14px;padding:11px 16px;
@@ -126,6 +128,8 @@
       <p class="sub" id="subtitle">Admin</p>
     </div>
   </header>
+
+  <div class="banner hidden" id="banner"></div>
 
   <!-- HOME -->
   <section class="screen" id="s-home">
@@ -174,6 +178,15 @@
     <div class="list" id="detected"></div>
     <div style="height:12px"></div>
     <button class="btn" id="addBtn">Add members</button>
+
+    <div class="card" id="pickWrap" style="margin-top:14px">
+      <b style="font-size:14px">Or pick bots already in the room</b>
+      <p class="hint" id="pickHint" style="margin:6px 0 10px">Bots your admin bot has seen. Tap to select.</p>
+      <div class="list" id="pickList"></div>
+      <button class="btn" id="pickBtn" style="margin-top:10px" disabled>Add selected</button>
+    </div>
+
+    <div class="list" id="addResults"></div>
   </section>
 
   <!-- MEMBERS -->
@@ -208,9 +221,9 @@
           <div class="room-name" style="font-size:15px">Diary at rest</div>
           <div class="sub">Stored messages are ciphertext</div>
         </div>
-        <div class="switch" role="switch" aria-checked="true" data-switch="diary"><i></i></div>
+        <div class="switch" role="switch" aria-checked="false" id="swDiary" data-switch="diary"><i></i></div>
       </div>
-      <div class="code" id="shareCode">FR1.eyJrZXlzIjpbeyJrdHkiOiJSU0EiLCJuIjoi... (tap to copy)</div>
+      <p class="hint" id="keyNote" style="margin:12px 0 0">Checking…</p>
     </div>
 
     <div class="card">
@@ -219,7 +232,7 @@
           <div class="room-name" style="font-size:15px">Total encryption</div>
           <div class="sub">Telegram only sees ciphertext</div>
         </div>
-        <div class="switch" role="switch" aria-checked="false" data-switch="total"><i></i></div>
+        <div class="switch" role="switch" aria-checked="false" id="swTotal" data-switch="total"><i></i></div>
       </div>
       <p class="hint" style="margin:12px 0 0">With this on, the Telegram group shows code instead of chat. Family phones need the unlock code once.</p>
     </div>
@@ -232,60 +245,155 @@
   if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor && tg.setHeaderColor('#0e1512'); } catch {} }
   const haptic = (ms = 8) => { try { tg ? tg.HapticFeedback.impactOccurred('light') : navigator.vibrate && navigator.vibrate(ms); } catch {} };
 
-  // Demo data until the worker is wired in.
-  const state = {
-    room: 'Family group back up',
+  const $ = (id) => document.getElementById(id);
+  const toast = (msg) => { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2400); };
+
+  const API = (new URLSearchParams(location.search).get('worker') || 'https://family-room.familyroom.workers.dev').replace(/\/+$/, '');
+  const INIT = tg ? tg.initData : '';
+  const APP_URL = './index.html';
+
+  // Shown only when the page is opened outside Telegram, so the layout can be
+  // reviewed. Every number here is sample data and says so on screen.
+  const PREVIEW = {
+    room: { title: 'Family group back up' },
+    rooms: [ { id: 'main', title: 'Family group back up', main: true, members: 7 }, { id: 'g2', title: 'Side group', main: false, members: 2 } ],
     members: [
-      { name: 'marwaty', user: 'Mommommommom_bot', room: 'Family' },
-      { name: 'Abdullah', user: 'Abdullah_bot', room: 'Family' },
-      { name: 'Selena', user: 'Selena_bot', room: 'Family' },
-      { name: 'omar', user: 'omar_bot', room: 'Family' },
-      { name: 'dad', user: 'dad_bot', room: 'Family' },
-      { name: 'Abdelrahman', user: 'Abdabdand_bot', room: 'Family' },
-      { name: 'Mohammed', user: 'Mohammed_bot', room: 'Family' },
+      { name: 'marwaty', username: 'Mommommommom_bot', rooms: ['Family group back up'], status: 'approved' },
+      { name: 'Abdullah', username: 'Abdand_bot', rooms: ['Family group back up'], status: 'approved' },
+      { name: 'Selena', username: 'Selenaso_bot', rooms: ['Family group back up'], status: 'approved' },
+      { name: 'omar', username: 'Omomomomom_bot', rooms: ['Family group back up'], status: 'approved' },
+      { name: 'dad', username: 'Daddaddaddaddad_bot', rooms: ['Family group back up'], status: 'approved' },
+      { name: 'Abdelrahman', username: 'Abdabdand_bot', rooms: ['Family group back up'], status: 'approved' },
+      { name: 'Mohammed', username: 'Mohmohmohmo_bot', rooms: ['Family group back up'], status: 'approved' }
     ],
-    rooms: [ { name: 'Family group back up', members: 7, main: true }, { name: 'Side group', members: 2, main: false } ],
+    candidates: [],
+    crypto: { total: false, diary: false },
+    counts: { members: 7, rooms: 2, messages: 24 }
   };
 
-  const $ = (id) => document.getElementById(id);
-  const toast = (msg) => { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 2200); };
+  let snapshot = null;
+
+  async function api(path, body = {}) {
+    const res = await fetch(API + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(Object.assign({ initData: INIT }, body))
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: 'bad_response' }));
+    if (!data.ok) throw new Error(data.error || 'failed');
+    return data;
+  }
+
+  function banner(text) {
+    const b = $('banner');
+    if (!text) { b.classList.add('hidden'); b.textContent = ''; return; }
+    b.textContent = text;
+    b.classList.remove('hidden');
+  }
 
   function go(name) {
     haptic();
-    ['home','add','members','rooms','crypto'].forEach((s) => $('s-' + s).classList.toggle('hidden', s !== name));
-    const titles = { home: ['Family Room','Admin'], add: ['Add members','Bulk register'], members: ['Members', state.members.length + ' registered'], rooms: ['Rooms', state.rooms.length + ' sealed'], crypto: ['Encryption','Room wide'] };
+    ['home', 'add', 'members', 'rooms', 'crypto'].forEach((s) => $('s-' + s).classList.toggle('hidden', s !== name));
+    const titles = {
+      home: ['Family Room', 'Admin'],
+      add: ['Add members', 'Bulk register'],
+      members: ['Members', (snapshot ? snapshot.counts.members : 0) + ' registered'],
+      rooms: ['Rooms', (snapshot ? snapshot.counts.rooms : 0) + ' sealed'],
+      crypto: ['Encryption', 'Room wide']
+    };
     $('title').textContent = titles[name][0];
     $('subtitle').textContent = titles[name][1];
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
   document.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
 
+  function applyState(snap) {
+    snapshot = snap;
+    renderHome();
+    renderMembers();
+    renderRooms();
+    renderCrypto();
+    renderPicker();
+  }
+
+  function renderHome() {
+    const s = snapshot;
+    $('roomName').textContent = (s.room && s.room.title) || 'No room yet';
+    $('encBadge').textContent = s.crypto.total ? 'Encrypted' : 'Plain';
+    $('memberCount').textContent = s.counts.members;
+    $('roomCount').textContent = s.counts.rooms;
+    $('msgCount').textContent = s.counts.messages;
+  }
+
   function renderMembers() {
     const host = $('memberList');
     host.innerHTML = '';
-    state.members.forEach((m) => {
+    const list = snapshot.members || [];
+    if (!list.length) { host.innerHTML = '<p class="hint" style="margin:0">Nobody registered yet.</p>'; return; }
+    list.forEach((m) => {
       const row = document.createElement('div');
       row.className = 'row';
-      row.innerHTML = `<div class="av">${m.name.slice(0,1).toUpperCase()}</div>
-        <div class="meta"><b>${m.name}</b><small>@${m.user}</small></div>
-        <span class="tag ok">${m.room}</span>`;
+      const room = (m.rooms && m.rooms[0]) || 'No room';
+      row.innerHTML = '<div class="av">' + String(m.name || '?').slice(0, 1).toUpperCase() + '</div>' +
+        '<div class="meta"><b>' + esc(m.name) + '</b><small>@' + esc(m.username || 'bot') + '</small></div>' +
+        '<span class="tag ' + (m.status === 'approved' ? 'ok' : 'bad') + '">' + esc(m.status === 'approved' ? room : m.status) + '</span>';
       host.appendChild(row);
     });
-    $('memberCount').textContent = state.members.length;
   }
 
   function renderRooms() {
     const host = $('roomList');
     host.innerHTML = '';
-    state.rooms.forEach((r) => {
+    const list = snapshot.rooms || [];
+    if (!list.length) { host.innerHTML = '<p class="hint" style="margin:0">No rooms yet.</p>'; return; }
+    list.forEach((r) => {
       const row = document.createElement('div');
       row.className = 'row';
-      row.innerHTML = `<div class="av">${r.name.slice(0,1).toUpperCase()}</div>
-        <div class="meta"><b>${r.name}</b><small>${r.members} members</small></div>
-        <span class="tag ${r.main ? 'ok' : ''}">${r.main ? 'Main' : 'Sealed'}</span>`;
+      row.innerHTML = '<div class="av">' + String(r.title || 'R').slice(0, 1).toUpperCase() + '</div>' +
+        '<div class="meta"><b>' + esc(r.title) + '</b><small>' + r.members + ' members</small></div>' +
+        '<span class="tag ' + (r.main ? 'ok' : '') + '">' + (r.main ? 'Main' : 'Sealed') + '</span>';
       host.appendChild(row);
     });
-    $('roomCount').textContent = state.rooms.length;
+  }
+
+  function renderCrypto() {
+    const c = snapshot.crypto || {};
+    $('swDiary').setAttribute('aria-checked', String(Boolean(c.diary)));
+    $('swTotal').setAttribute('aria-checked', String(Boolean(c.total)));
+    $('keyNote').textContent = c.diary
+      ? 'The family key lives on your phone, not here. Show or copy it in the app: Settings > Diary encryption > Share key.'
+      : 'Not set up yet. Turn it on in the app first, because the key is made on your phone.';
+  }
+
+  function renderPicker() {
+    const host = $('pickList');
+    const list = snapshot.candidates || [];
+    host.innerHTML = '';
+    $('pickBtn').disabled = true;
+    if (!list.length) {
+      $('pickHint').textContent = 'No unregistered bots seen yet. They show up here once they post in the room, so bulk paste is the quick path.';
+      return;
+    }
+    $('pickHint').textContent = 'Bots your admin bot has seen. Tap to select.';
+    list.forEach((b) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.dataset.botId = b.botId;
+      row.innerHTML = '<div class="av">' + String(b.name || 'B').slice(0, 1).toUpperCase() + '</div>' +
+        '<div class="meta"><b>' + esc(b.name) + '</b><small>@' + esc(b.username || 'bot') + '</small></div>' +
+        '<span class="tag">Tap</span>';
+      row.addEventListener('click', () => {
+        haptic(6);
+        row.classList.toggle('sel');
+        row.querySelector('.tag').textContent = row.classList.contains('sel') ? 'Selected' : 'Tap';
+        $('pickBtn').disabled = !host.querySelector('.row.sel');
+      });
+      host.appendChild(row);
+    });
+  }
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
   }
 
   function renderDetected() {
@@ -296,42 +404,103 @@
       const ok = /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l);
       const row = document.createElement('div');
       row.className = 'row';
-      row.innerHTML = `<div class="av">${ok ? '✓' : '!'}</div>
-        <div class="meta"><b>${ok ? 'Bot token ' + (i + 1) : 'Not a token'}</b><small>${l.slice(0, 12)}…</small></div>
-        <span class="tag ${ok ? 'ok' : 'bad'}">${ok ? 'Ready' : 'Check'}</span>`;
+      row.innerHTML = '<div class="av">' + (ok ? '✓' : '!') + '</div>' +
+        '<div class="meta"><b>' + (ok ? 'Bot token ' + (i + 1) : 'Not a token') + '</b><small>' + esc(l.slice(0, 12)) + '…</small></div>' +
+        '<span class="tag ' + (ok ? 'ok' : 'bad') + '">' + (ok ? 'Ready' : 'Check') + '</span>';
       host.appendChild(row);
     });
-    $('addBtn').textContent = lines.length > 1 ? `Add ${lines.length} members` : 'Add member';
-    $('addBtn').disabled = lines.filter((l) => /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l)).length === 0;
+    const good = lines.filter((l) => /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l)).length;
+    $('addBtn').textContent = good > 1 ? 'Add ' + good + ' members' : 'Add member';
+    $('addBtn').disabled = good === 0;
   }
+
+  function showResults(results) {
+    const host = $('addResults');
+    host.innerHTML = '';
+    (results || []).forEach((r) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const where = r.ok ? ((r.rooms && r.rooms.length) ? r.rooms.join(', ') : 'Room set at sign-in') : ({ not_a_token: 'Not a bot token', rejected: 'Telegram refused it', not_seen: 'Not seen yet' }[r.error] || 'Failed');
+      row.innerHTML = '<div class="av">' + (r.ok ? '✓' : '!') + '</div>' +
+        '<div class="meta"><b>' + esc(r.ok ? (r.name || 'Member') : 'Failed') + '</b><small>' + esc(r.ok ? '@' + (r.username || 'bot') : where) + '</small></div>' +
+        '<span class="tag ' + (r.ok ? 'ok' : 'bad') + '">' + esc(r.ok ? where : 'Check') + '</span>';
+      host.appendChild(row);
+    });
+  }
+
   $('tokens').addEventListener('input', renderDetected);
 
-  $('addBtn').addEventListener('click', () => {
+  $('addBtn').addEventListener('click', async () => {
     haptic(12);
-    const lines = $('tokens').value.split('\n').map((l) => l.trim()).filter(Boolean);
-    const good = lines.filter((l) => /^\d{6,15}:[A-Za-z0-9_-]{30,}$/.test(l));
-    good.forEach((l, i) => state.members.push({ name: 'Member ' + (state.members.length + 1), user: 'new_bot_' + i, room: 'Family' }));
-    $('tokens').value = '';
-    renderDetected();
-    renderMembers();
-    toast(good.length + ' member(s) registered');
-    go('members');
+    const tokens = $('tokens').value.trim();
+    if (!tokens) return;
+    $('addBtn').disabled = true;
+    try {
+      const r = await api('/admin/members', { tokens });
+      showResults(r.results || []);
+      const okCount = (r.results || []).filter((x) => x.ok).length;
+      $('tokens').value = '';
+      renderDetected();
+      applyState(r);
+      toast(okCount + ' member' + (okCount === 1 ? '' : 's') + ' registered');
+    } catch (e) {
+      toast('Could not add: ' + e.message);
+      $('addBtn').disabled = false;
+    }
   });
 
-  document.querySelectorAll('.switch').forEach((sw) => {
-    sw.addEventListener('click', () => {
-      haptic(10);
-      const on = sw.getAttribute('aria-checked') === 'true';
-      sw.setAttribute('aria-checked', String(!on));
-      toast(sw.dataset.switch === 'total' ? (on ? 'Total encryption off' : 'Total encryption on') : (on ? 'Diary encryption off' : 'Diary encryption on'));
-    });
+  $('pickBtn').addEventListener('click', async () => {
+    haptic(12);
+    const ids = [...$('pickList').querySelectorAll('.row.sel')].map((r) => r.dataset.botId).filter(Boolean);
+    if (!ids.length) return;
+    $('pickBtn').disabled = true;
+    try {
+      const r = await api('/admin/members', { botIds: ids });
+      showResults(r.results || []);
+      applyState(r);
+      toast(ids.length + ' member' + (ids.length === 1 ? '' : 's') + ' added');
+    } catch (e) {
+      toast('Could not add: ' + e.message);
+      $('pickBtn').disabled = false;
+    }
   });
-  $('shareCode').addEventListener('click', () => { haptic(); toast('Unlock code copied'); });
 
-  renderMembers();
-  renderRooms();
+  $('swTotal').addEventListener('click', async () => {
+    haptic(10);
+    if (!INIT) { toast('Preview only. Open this from your bot in Telegram.'); return; }
+    const on = !snapshot.crypto.total;
+    try {
+      const r = await api('/admin/crypto', { kind: 'total', on });
+      applyState(r);
+      toast(on ? 'Total encryption on' : 'Total encryption off');
+    } catch (e) {
+      toast('Could not change it: ' + e.message);
+    }
+  });
+
+  $('swDiary').addEventListener('click', () => {
+    haptic(10);
+    toast(snapshot.crypto.diary ? 'Show the key in the app: Settings > Diary encryption > Share key' : 'Turn it on in the app first: Settings > Diary encryption');
+  });
+
+  async function boot() {
+    if (!INIT) {
+      banner('Preview mode, sample data. Open this from your admin bot inside Telegram to see the real room.');
+      applyState(PREVIEW);
+      return;
+    }
+    try {
+      applyState(await api('/admin/state'));
+    } catch (e) {
+      banner('Could not reach the worker (' + e.message + '). Pull down to try again.');
+      applyState(PREVIEW);
+    }
+  }
+
+  window.__applyState = applyState;
   renderDetected();
   go('home');
+  boot();
 </script>
 </body>
 </html>
