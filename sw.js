@@ -1,6 +1,6 @@
 /* Family Room Service Worker — Offline Caching & App Shell */
-const SHELL_CACHE = 'family-room-shell-v17';
-const RUNTIME_CACHE = 'family-room-runtime-v17';
+const SHELL_CACHE = 'family-room-shell-v18';
+const RUNTIME_CACHE = 'family-room-runtime-v18';
 
 const PRECACHE_URLS = [
   './',
@@ -72,14 +72,23 @@ self.addEventListener('fetch', (event) => {
   // Same-origin requests: Network-first for HTML navigations, Stale-While-Revalidate for assets
   if (url.origin === self.location.origin) {
     if (request.mode === 'navigate') {
+      // Only the app shell may overwrite the offline index.html. A navigation to
+      // another page (admin.html) must never poison it.
+      const isShell = /\/(index\.html)?$/.test(url.pathname);
       event.respondWith(
         fetch(request)
           .then((response) => {
-            const copy = response.clone();
-            caches.open(SHELL_CACHE).then((cache) => cache.put('./index.html', copy));
+            if (isShell) {
+              const copy = response.clone();
+              caches.open(SHELL_CACHE).then((cache) => cache.put('./index.html', copy));
+            }
             return response;
           })
-          .catch(() => caches.match('./index.html').then((r) => r || caches.match('./')))
+          .catch(() =>
+            isShell
+              ? caches.match('./index.html').then((r) => r || caches.match('./'))
+              : caches.match(request)
+          )
       );
       return;
     }
