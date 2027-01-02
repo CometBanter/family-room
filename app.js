@@ -13,7 +13,7 @@ const ROOMS_URL = 'https://family-room-rooms.familyroom.workers.dev';
 const TG_API = 'https://api.telegram.org';
 // Bumped on every deploy. The worker records it per device so a phone running a
 // stale build is visible from the server instead of guessed from a screenshot.
-const APP_BUILD = 'v18';
+const APP_BUILD = 'v19';
 let buildReported = false;
 
 function workerBase() {
@@ -305,7 +305,7 @@ function fileExtOf(name = '', mime = '') {
   return 'bin';
 }
 
-async function sendAlbum(chatId, kind, items, caption) {
+async function sendAlbum(chatId, kind, items, caption, captions = null) {
   const fd = new FormData();
   fd.append('chat_id', chatId);
   const media = items.map((item, i) => {
@@ -313,12 +313,53 @@ async function sendAlbum(chatId, kind, items, caption) {
     const ext = kind === 'photo' ? 'jpg' : fileExtOf(item.fileName || '', item.blob.type);
     fd.append(key, item.blob, item.fileName || `${kind}-${i + 1}.${ext}`);
     const entry = { type: kind, media: `attach://${key}` };
-    if (i === 0 && caption) entry.caption = caption;
+    const own = captions && captions[i];
+    if (own) entry.caption = own;
+    else if (i === 0 && caption) entry.caption = caption;
     if (kind === 'video') entry.supports_streaming = true;
     return entry;
   });
   fd.append('media', JSON.stringify(media));
   return await tgCall('sendMediaGroup', fd, true);
+}
+
+// Media sealing: with Total encryption on, the file itself becomes ciphertext
+// and the caption carries only the envelope plus what the file was. Telegram
+// ends up holding a nameless blob it cannot open, and the app rebuilds the
+// picture from it on the phones that hold the family key.
+async function sealMediaBlob(blob, meta) {
+  try {
+    if (!(state.crypto && state.crypto.e2e) || !blob) return null;
+    const pub = await diaryPublicKeyObj();
+    if (!pub) return null;
+    const buf = await blob.arrayBuffer();
+    const aes = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aes, buf);
+    const rawKey = await crypto.subtle.exportKey('raw', aes);
+    const wrapped = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, pub, rawKey);
+    const metaB64 = b64uFromBuf(new TextEncoder().encode(JSON.stringify(meta || {})));
+    return {
+      blob: new Blob([ct], { type: 'application/octet-stream' }),
+      envelope: `E2EM1.${b64uFromBuf(iv)}.${b64uFromBuf(wrapped)}.${metaB64}`
+    };
+  } catch {
+    return null;
+  }
+}
+
+function parseMediaEnvelope(text) {
+  const s = String(text || '');
+  if (!s.startsWith('E2EM1.')) return null;
+  const parts = s.split('.');
+  if (parts.length !== 4) return null;
+  let meta = {};
+  try {
+    meta = JSON.parse(new TextDecoder().decode(bufFromB64u(parts[3]))) || {};
+  } catch {
+    meta = {};
+  }
+  return { v: 1, iv: parts[1], key: parts[2], meta };
 }
 
 /**
@@ -328,13 +369,52 @@ async function sendAlbum(chatId, kind, items, caption) {
 async function sendMedia(payload, onProgress = () => {}) {
   const msg = payload.message || {};
   const chatId = await ensureChatId();
-  const caption = await sealForTelegram(prefixed((msg.caption || '').trim()));
+  const captionPlain = prefixed((msg.caption || '').trim());
+  const caption = await sealForTelegram(captionPlain);
   let mirrors = [];
+
+  // A sealed file goes up as a nameless document whose caption is the envelope.
+  // Telegram keeps bytes it cannot open and never sees the file's name or type.
+  const sealAll = async (list, metaOf) => {
+    const out = [];
+    for (const item of list) out.push(await sealMediaBlob(item.blob, metaOf(item)));
+    return out.every(Boolean) ? out : null;
+  };
+
+  const sendSealedAlbum = async (sealedList, kind) => {
+    const caps = sealedList.map((s) => s.envelope);
+    if (sealedList.length === 1) {
+      const fd = new FormData();
+      fd.append('chat_id', chatId);
+      fd.append('document', sealedList[0].blob, `${kind}.bin`);
+      fd.append('caption', caps[0]);
+      const sent = await tgCall('sendDocument', fd, true);
+      return [sent];
+    }
+    const items = sealedList.map((s, i) => ({ blob: s.blob, fileName: `${kind}-${i + 1}.bin` }));
+    return await sendAlbum(chatId, 'document', items, null, caps);
+  };
+
+  const sealedMirrors = (sent, caps, kind) =>
+    (sent || []).map((m, i) => ({
+      type: 'document',
+      fileId: m && m.document ? m.document.file_id : null,
+      tgId: m && m.message_id,
+      fileName: `${kind}-${i + 1}.bin`,
+      mime: 'application/octet-stream',
+      text: caps[i] || ''
+    }));
 
   if (msg.type === 'photos') {
     const items = (msg.media || []).filter((p) => p.blob);
     if (!items.length) throw new Error(t('uploadFailed'));
     onProgress(12);
+    const sealed = await sealAll(items, (it) => ({ t: 'photo', m: it.blob.type || 'image/jpeg', n: it.fileName || 'photo.jpg', cap: captionPlain }));
+    if (sealed) {
+      const sent = await sendSealedAlbum(sealed, 'photo');
+      onProgress(100);
+      return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now(), mirrors: sealedMirrors(sent, sealed.map((s) => s.envelope), 'photo') };
+    }
     if (items.length === 1) {
       const fd = new FormData();
       fd.append('chat_id', chatId);
@@ -361,6 +441,12 @@ async function sendMedia(payload, onProgress = () => {}) {
     const parts = (msg.parts || []).filter((p) => p.blob);
     if (!parts.length) throw new Error(t('uploadFailed'));
     onProgress(12);
+    const sealed = await sealAll(parts, (p) => ({ t: 'video', m: p.blob.type || 'video/mp4', n: p.fileName || 'video.mp4', d: p.duration || null, cap: captionPlain }));
+    if (sealed) {
+      const sent = await sendSealedAlbum(sealed, 'video');
+      onProgress(100);
+      return { ok: true, remoteId: `album_${Date.now()}`, deliveredAt: Date.now(), mirrors: sealedMirrors(sent, sealed.map((s) => s.envelope), 'video') };
+    }
     if (parts.length === 1) {
       const fd = new FormData();
       fd.append('chat_id', chatId);
@@ -385,6 +471,7 @@ async function sendMedia(payload, onProgress = () => {}) {
         fileId: m && m.video ? m.video.file_id : null,
         thumbFileId: m && m.video && m.video.thumbnail ? m.video.thumbnail.file_id : null,
         duration: m && m.video ? m.video.duration : null,
+        tgId: m && m.message_id,
         text: i === 0 ? caption || '' : ''
       }));
     }
@@ -398,6 +485,30 @@ async function sendMedia(payload, onProgress = () => {}) {
     const isVoiceNative = type.includes('ogg') || type.includes('mpeg') || type.includes('mp4') || type.includes('m4a');
     const ext = type.includes('ogg') ? 'ogg' : type.includes('mp4') || type.includes('m4a') ? 'm4a' : 'webm';
     const fileName = `voice.${ext}`;
+
+    const sealedVoice = await sealMediaBlob(msg.blob, { t: 'voice', m: msg.blob.type || 'audio/webm', n: fileName, d: msg.duration || null, cap: captionPlain });
+    if (sealedVoice) {
+      const fd = new FormData();
+      fd.append('chat_id', chatId);
+      fd.append('document', sealedVoice.blob, 'voice.bin');
+      fd.append('caption', sealedVoice.envelope);
+      onProgress(60);
+      const sent = await tgCall('sendDocument', fd, true);
+      onProgress(100);
+      return {
+        ok: true,
+        remoteId: `voice_${Date.now()}`,
+        deliveredAt: Date.now(),
+        mirrors: [{
+          type: 'document',
+          fileId: sent && sent.document ? sent.document.file_id : null,
+          tgId: sent && sent.message_id,
+          fileName: 'voice.bin',
+          mime: 'application/octet-stream',
+          text: sealedVoice.envelope
+        }]
+      };
+    }
 
     const sendAs = async (method, field) => {
       const fd = new FormData();
@@ -439,6 +550,29 @@ async function sendMedia(payload, onProgress = () => {}) {
   if (msg.type === 'file') {
     const f = msg.file || {};
     if (!f.blob) throw new Error(t('uploadFailed'));
+    const sealedFile = await sealMediaBlob(f.blob, { t: 'document', m: f.mime || f.blob.type || 'application/octet-stream', n: f.name || 'file', cap: captionPlain });
+    if (sealedFile) {
+      const fd = new FormData();
+      fd.append('chat_id', chatId);
+      fd.append('document', sealedFile.blob, 'file.bin');
+      fd.append('caption', sealedFile.envelope);
+      onProgress(60);
+      const sent = await tgCall('sendDocument', fd, true);
+      onProgress(100);
+      return {
+        ok: true,
+        remoteId: `doc_${Date.now()}`,
+        deliveredAt: Date.now(),
+        mirrors: [{
+          type: 'document',
+          fileId: sent && sent.document ? sent.document.file_id : null,
+          tgId: sent && sent.message_id,
+          fileName: 'file.bin',
+          mime: 'application/octet-stream',
+          text: sealedFile.envelope
+        }]
+      };
+    }
     const fd = new FormData();
     fd.append('chat_id', chatId);
     fd.append('document', f.blob, f.name || 'file');
@@ -473,8 +607,10 @@ function fileUrl(fileId) {
 }
 
 function diaryToMessage(e) {
-  if (e && e.locked && !String(e.text || '').trim()) {
-    e = { ...e, text: '🔒 Locked message' };
+  if (e && e.locked && (!String(e.text || '').trim() || String(e.text || '').startsWith('E2EM1.'))) {
+    const mt = e.mediaEnv && e.mediaEnv.meta && e.mediaEnv.meta.t;
+    const what = mt === 'video' ? 'video' : mt === 'voice' ? 'voice note' : e.mediaEnv ? 'file' : 'message';
+    e = { ...e, type: 'text', text: `🔒 Locked ${what}. This phone does not have the family key.` };
   }
   const base = {
     id: e.id,
@@ -485,15 +621,15 @@ function diaryToMessage(e) {
     remoteId: e.id
   };
   if (e.type === 'photo') {
-    return { ...base, type: 'photos', caption: e.text || '', media: [{ objectUrl: fileUrl(e.fileId), label: '', art: 'oliveGarden', seed: 0 }] };
+    return { ...base, type: 'photos', caption: e.text || '', media: [{ objectUrl: e.objectUrl || fileUrl(e.fileId), label: '', art: 'oliveGarden', seed: 0 }] };
   }
   if (e.type === 'video') {
     return {
       ...base,
       type: 'video',
       caption: e.text || '',
-      objectUrl: fileUrl(e.fileId),
-      parts: [{ title: e.text || t('videoLabel'), duration: e.duration || 0, objectUrl: fileUrl(e.fileId) }]
+      objectUrl: e.objectUrl || fileUrl(e.fileId),
+      parts: [{ title: e.text || t('videoLabel'), duration: e.duration || 0, objectUrl: e.objectUrl || fileUrl(e.fileId) }]
     };
   }
   if (e.type === 'voice') {
@@ -503,7 +639,7 @@ function diaryToMessage(e) {
       duration: e.duration || 0,
       waveform: makeWave((e.fileId || '').length % 100, 28),
       transcript: '',
-      objectUrl: fileUrl(e.fileId)
+      objectUrl: e.objectUrl || fileUrl(e.fileId)
     };
   }
   if (e.type === 'document') {
@@ -515,7 +651,7 @@ function diaryToMessage(e) {
         ext: fileExtOf(e.fileName || '', e.mime || ''),
         size: e.fileSize || 0,
         mime: e.mime || 'application/octet-stream',
-        objectUrl: fileUrl(e.fileId)
+        objectUrl: e.objectUrl || fileUrl(e.fileId)
       }
     };
   }
@@ -630,7 +766,51 @@ async function decryptDiaryEntries(entries) {
 
 async function diaryToMessages(entries) {
   await decryptDiaryEntries(entries);
+  await decryptSealedMedia(entries);
   return diaryToMessagesSync(entries);
+}
+
+// Media sealed on the phone arrives as a document whose caption is the envelope.
+// Open the envelope, pull the bytes through the worker, and rebuild the real
+// file on this phone only.
+async function decryptSealedMedia(entries) {
+  const list = (entries || []).filter(
+    (e) => e && !e.mediaOpen && typeof e.text === 'string' && e.text.startsWith('E2EM1.')
+  );
+  if (!list.length) return entries;
+  const key = await diaryPrivateKey();
+  if (!key) {
+    list.forEach((e) => {
+      e.locked = true;
+      e.mediaEnv = parseMediaEnvelope(e.text);
+    });
+    return entries;
+  }
+  for (const e of list) {
+    const env = parseMediaEnvelope(e.text);
+    if (!env) continue;
+    try {
+      const raw = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, key, bufFromB64u(env.key));
+      const aes = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['decrypt']);
+      const res = await fetch(fileUrl(e.fileId));
+      if (!res.ok) throw new Error('file');
+      const ct = await res.arrayBuffer();
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bufFromB64u(env.iv) }, aes, ct);
+      const m = env.meta || {};
+      e.objectUrl = URL.createObjectURL(new Blob([plain], { type: m.m || 'application/octet-stream' }));
+      e.mediaOpen = true;
+      e.mediaEnv = env;
+      if (m.m) e.mime = m.m;
+      if (m.n) e.fileName = m.n;
+      if (m.t) e.type = m.t;
+      if (m.d) e.duration = m.d;
+      e.text = m.cap || '';
+    } catch {
+      e.locked = true;
+      e.mediaEnv = env;
+    }
+  }
+  return entries;
 }
 
 function diaryToMessagesSync(entries) {
